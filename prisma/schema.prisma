@@ -43,6 +43,9 @@ enum FeeStatus {
   DEDUCTED
   FAILED
   WAIVED
+  // A hold that was given back without being captured (e.g. the artisan's
+  // request fee when the USER cancels after the artisan accepted).
+  RELEASED
 }
 
 enum WalletOwnerType {
@@ -62,6 +65,8 @@ enum WalletTxStatus {
   PENDING
   SUCCESS
   FAILED
+  // A PENDING hold that was released instead of captured — no money moved.
+  RELEASED
 }
 
 enum CommunityType {
@@ -327,13 +332,21 @@ model ServiceRequest {
   status                RequestStatus  @default(PENDING)
   feeStatus             FeeStatus      @default(PENDING)
   platformFeeUser       Decimal?       @db.Decimal(10, 2)
-  // No split exists — the artisan receives no part of this fee for now
-  // (explicit decision), kept only for historical/display parity with
-  // platformFeeUser. Revisit if a real revenue-split model is designed.
+  // The ARTISAN's own request fee (flat ARTISAN_REQUEST_FEE_NGN, ₦500 by
+  // default), snapshotted at creation. Separate charge from the user's
+  // platformFeeUser, with its own lifecycle in the artisanFee* fields below.
   platformFeeArtisan    Decimal?       @db.Decimal(10, 2)
+  // feeStatus/feeHeldAt/feeDeductedAt are the USER's fee only.
   // Set when the fee is escrowed on arrival (see Wallet.lockedAmount).
   feeHeldAt             DateTime?
   feeDeductedAt         DateTime?
+  // The ARTISAN's request fee: held on /accept, captured on the user's
+  // /confirm, released if the USER cancels after accepting, left HELD
+  // (pending admin review) if the artisan cancels or the user rejects the
+  // artisan's completion claim.
+  artisanFeeStatus      FeeStatus      @default(PENDING)
+  artisanFeeHeldAt      DateTime?
+  artisanFeeDeductedAt  DateTime?
   // Real Service Trail timestamps — set on the real PATCH /:id/accept and
   // /:id/arrive transitions. Previously only tracked client-side (both
   // sides had their own local copy, neither persisted), which meant the

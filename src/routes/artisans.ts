@@ -12,6 +12,7 @@ import { ok, fail, parsePagination, paginationMeta, haversineKm } from '../utils
 import { sanitiseUser } from '../services/authService';
 import { requireArtisan, requireAdmin, requireUser } from '../middleware/auth';
 import { uploadProfileImage, uploadVerificationDocument } from '../services/supabaseStorage';
+import { artisanRequestFeeNgn, availableBalance } from '../services/artisanFee';
 
 const verificationSchema = z.object({
   status: z.enum(['APPROVED', 'REJECTED']),
@@ -52,7 +53,8 @@ const artisansRoutes: FastifyPluginAsync = async (app) => {
     return reply.send(ok([]));
   });
 
-  // ── GET /nearby — real: available, active, APPROVED artisans in a
+  // ── GET /nearby — real: available, active, APPROVED artisans with at
+  // least the artisan request fee available in their wallet, in a
   // category, within FAR_ARTISAN_RADIUS_KM of the given point, nearest
   // first. Distance filtering happens in app code via haversineKm rather
   // than a PostGIS query - fine at this scale, revisit if artisan volume
@@ -75,17 +77,24 @@ const artisansRoutes: FastifyPluginAsync = async (app) => {
         verificationStatus: 'APPROVED',
         geoLocation: { not: Prisma.JsonNull },
       },
-      include: { category: true },
+      include: { category: true, wallet: true },
     });
 
+    // Artisans who can't cover their own request fee can't accept, so
+    // don't offer them to users at all (see services/artisanFee.ts).
+    const fee = artisanRequestFeeNgn();
+
     const nearby = candidates
+      .filter(({ wallet }) => availableBalance(wallet) >= fee)
+      // Never send another person's wallet to the client.
+      .map(({ wallet: _wallet, ...artisan }) => artisan)
       .map((artisan) => {
         const geo = artisan.geoLocation as { coordinates?: [number, number] } | null;
         if (!geo?.coordinates) return null;
         const [lng, lat] = geo.coordinates;
         return { artisan, distanceKm: haversineKm(latitude, longitude, lat, lng) };
       })
-      .filter((x): x is { artisan: (typeof candidates)[number]; distanceKm: number } => x !== null && x.distanceKm <= radiusKm)
+      .filter((x): x is NonNullable<typeof x> => x !== null && x.distanceKm <= radiusKm)
       .sort((a, b) => a.distanceKm - b.distanceKm)
       .map(({ artisan, distanceKm }) => ({
         ...sanitiseUser(artisan),

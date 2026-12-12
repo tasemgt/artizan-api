@@ -92,6 +92,8 @@ services:
         sync: false
       - key: MIN_WALLET_BALANCE_NGN
         sync: false
+      - key: ARTISAN_REQUEST_FEE_NGN
+        value: "500"
       - key: REQUEST_TIMEOUT_SECONDS
         sync: false
       - key: FAR_ARTISAN_RADIUS_KM

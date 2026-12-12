@@ -15,6 +15,7 @@ import { prisma } from '../server';
 import { ok, fail, parsePagination, paginationMeta } from '../utils/helpers';
 import { requireRole } from '../middleware/auth';
 import { initiatePayment, verifyTransaction } from '../services/flutterwave';
+import { artisanRequestFeeNgn } from '../services/artisanFee';
 
 const requireUserOrArtisan = requireRole('user', 'artisan');
 
@@ -89,6 +90,8 @@ const walletsRoutes: FastifyPluginAsync = async (app) => {
       // held platform fee (see serviceRequests.ts's /arrive) aren't.
       availableBalance: Number(balance) - Number(lockedAmount),
       xpPoints,
+      // Artisans only: what they need available to receive/accept requests.
+      ...(req.authUser.role === 'artisan' ? { artisanRequestFeeNgn: artisanRequestFeeNgn() } : {}),
     }));
   });
 

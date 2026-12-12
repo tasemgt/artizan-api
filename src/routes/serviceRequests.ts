@@ -8,9 +8,9 @@
 //   simulated animation on both sides. Only the accept/reject/arrive/
 //   complete DECISIONS are real now, driven by the artisan's own actions
 //   and polled by the user - not continuous position streaming.
-// - Wallet fee hold/capture: platformFeeUser/platformFeeArtisan are set
-//   from the category's fee at creation time, but nothing debits a wallet
-//   anywhere in this file. That's its own later step.
+// - Fees: the USER's platform fee is held on /arrive and captured on
+//   /confirm; the ARTISAN's request fee is held on /accept and captured on
+//   /confirm too (see services/artisanFee.ts for its full lifecycle).
 // - Community real-matching: requestType can be COMMUNITY with a
 //   communityId, but nothing here validates membership/community rules -
 //   communities themselves are still a separate, not-yet-real concept.
@@ -21,6 +21,16 @@ import { prisma } from '../server';
 import { ok, fail, generateAccessCode } from '../utils/helpers';
 import { sanitiseUser } from '../services/authService';
 import { requireUser, requireArtisan, requireRole } from '../middleware/auth';
+import {
+  artisanRequestFeeNgn, availableBalance, holdFee, captureHeldFee, releaseHeldFee,
+} from '../services/artisanFee';
+
+// Thrown inside a $transaction to roll it back and map to an HTTP response.
+class RouteError extends Error {
+  constructor(public statusCode: number, public code: string, message: string, public details?: unknown) {
+    super(message);
+  }
+}
 
 const createSchema = z.object({
   artisanId:             z.string().uuid(),
@@ -95,8 +105,15 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
       communityId, communityNameFreeText, requestAddress,
     } = parsed.data;
 
-    const artisan = await prisma.artisan.findUnique({ where: { id: artisanId } });
+    const artisan = await prisma.artisan.findUnique({ where: { id: artisanId }, include: { wallet: true } });
     if (!artisan) return reply.status(404).send(fail('NOT_FOUND', 'Artisan not found.'));
+
+    // Nearby search already hides artisans who can't cover their request
+    // fee; this catches a stale list (they spent it since the search).
+    const artisanFee = artisanRequestFeeNgn();
+    if (availableBalance(artisan.wallet) < artisanFee) {
+      return reply.status(409).send(fail('ARTISAN_UNAVAILABLE', 'This artisan can\'t take requests right now. Please pick another.'));
+    }
 
     const category = await prisma.category.findUnique({ where: { id: categoryId } });
     if (!category) return reply.status(400).send(fail('INVALID_CATEGORY', 'Category does not exist.'));
@@ -111,10 +128,9 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
         communityNameFreeText: communityNameFreeText ?? null,
         requestAddress:        requestAddress ?? null,
         userCoords:            toGeoPoint(latitude, longitude),
-        // Same value on both sides for now - no fee-split logic exists yet
-        // (that's the wallet-fee-capture step, still separately deferred).
         platformFeeUser:    category.platformFeeNgn,
-        platformFeeArtisan: category.platformFeeNgn,
+        // Flat, not per-category — see services/artisanFee.ts.
+        platformFeeArtisan: artisanFee,
       },
       include,
     });
@@ -176,16 +192,40 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
       return reply.status(409).send(fail('INVALID_STATUS', `Cannot accept a request in status ${sr.status}.`));
     }
 
-    const updated = await prisma.serviceRequest.update({
-      where: { id: sr.id },
-      data: {
-        status: 'ARTISAN_ACCEPTED',
-        artisanAcceptedCoords: toGeoPoint(parsed.data.latitude, parsed.data.longitude),
-        acceptedAt: new Date(),
-      },
-      include,
-    });
-    return reply.send(ok(serialize(updated)));
+    const fee = sr.platformFeeArtisan != null ? Number(sr.platformFeeArtisan) : artisanRequestFeeNgn();
+
+    try {
+      const updated = await prisma.$transaction(async (tx) => {
+        // Conditional on status so a double-tap can't accept (and hold) twice.
+        const claimed = await tx.serviceRequest.updateMany({
+          where: { id: sr.id, status: 'PENDING' },
+          data: {
+            status: 'ARTISAN_ACCEPTED',
+            artisanAcceptedCoords: toGeoPoint(parsed.data.latitude, parsed.data.longitude),
+            acceptedAt: new Date(),
+          },
+        });
+        if (claimed.count === 0) throw new RouteError(409, 'INVALID_STATUS', 'This request is no longer pending.');
+
+        let feeFields: { artisanFeeStatus?: 'HELD'; artisanFeeHeldAt?: Date } = {};
+        if (fee > 0) {
+          const artisan = await tx.artisan.findUniqueOrThrow({ where: { id: req.authUser.id }, include: { wallet: true } });
+          const held = await holdFee(tx, artisan.walletId, sr.id, fee);
+          if (!held) {
+            throw new RouteError(402, 'INSUFFICIENT_FUNDS',
+              `You need ₦${fee.toLocaleString()} available in your wallet to accept requests.`,
+              { requiredAmount: fee, availableBalance: availableBalance(artisan.wallet) });
+          }
+          feeFields = { artisanFeeStatus: 'HELD', artisanFeeHeldAt: new Date() };
+        }
+
+        return tx.serviceRequest.update({ where: { id: sr.id }, data: feeFields, include });
+      });
+      return reply.send(ok(serialize(updated)));
+    } catch (e) {
+      if (e instanceof RouteError) return reply.status(e.statusCode).send(fail(e.code, e.message, e.details));
+      throw e;
+    }
   });
 
   // ── PATCH /:id/reject — artisan, pre-accept only. Mirrors
@@ -238,30 +278,8 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
       if (fee != null) {
         const user = await tx.user.findUnique({ where: { id: sr.userId } });
         const wallet = user ? await tx.wallet.findUnique({ where: { id: user.walletId } }) : null;
-        if (wallet) {
-          const available = Number(wallet.balance) - Number(wallet.lockedAmount);
-          if (available >= Number(fee)) {
-            await tx.wallet.update({
-              where: { id: wallet.id },
-              data: { lockedAmount: { increment: fee } },
-            });
-            // Raw balance is untouched by a hold — only lockedAmount moves.
-            // status PENDING here means "held, not yet captured", updated
-            // to SUCCESS on /confirm (see below) rather than creating a
-            // second transaction row for the same fee.
-            await tx.walletTransaction.create({
-              data: {
-                walletId: wallet.id,
-                type: 'PLATFORM_FEE',
-                amount: fee,
-                balanceBefore: wallet.balance,
-                balanceAfter: wallet.balance,
-                status: 'PENDING',
-                serviceRequestId: sr.id,
-              },
-            });
-            feeFields = { feeHeldAt: new Date(), feeStatus: 'HELD' };
-          }
+        if (wallet && await holdFee(tx, wallet.id, sr.id, Number(fee))) {
+          feeFields = { feeHeldAt: new Date(), feeStatus: 'HELD' };
         }
       }
 
@@ -332,26 +350,7 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
 
         if (realWallet && sr.feeStatus === 'HELD') {
           // Happy path — release the escrow and spend it in one step.
-          await tx.wallet.update({
-            where: { id: realWallet.id },
-            data: {
-              balance:      { decrement: fee },
-              lockedAmount: { decrement: fee },
-            },
-          });
-          const pendingTx = await tx.walletTransaction.findFirst({
-            where: { serviceRequestId: sr.id, type: 'PLATFORM_FEE', status: 'PENDING' },
-          });
-          if (pendingTx) {
-            await tx.walletTransaction.update({
-              where: { id: pendingTx.id },
-              data: {
-                status: 'SUCCESS',
-                balanceBefore: realWallet.balance,
-                balanceAfter:  Number(realWallet.balance) - Number(fee),
-              },
-            });
-          }
+          await captureHeldFee(tx, realWallet.id, sr.id, Number(fee));
           feeFields = { feeDeductedAt: new Date(), feeStatus: 'DEDUCTED' };
         } else if (realWallet) {
           // No hold was ever placed (insufficient funds at arrival time) —
@@ -381,9 +380,18 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
         }
       }
 
+      // The artisan's request fee, held since /accept. Requests accepted
+      // before this fee existed stay PENDING and are never charged.
+      let artisanFeeFields: { artisanFeeStatus?: 'DEDUCTED'; artisanFeeDeductedAt?: Date } = {};
+      if (sr.artisanFeeStatus === 'HELD' && sr.artisanId && sr.platformFeeArtisan != null) {
+        const artisan = await tx.artisan.findUniqueOrThrow({ where: { id: sr.artisanId } });
+        await captureHeldFee(tx, artisan.walletId, sr.id, Number(sr.platformFeeArtisan));
+        artisanFeeFields = { artisanFeeStatus: 'DEDUCTED', artisanFeeDeductedAt: new Date() };
+      }
+
       return tx.serviceRequest.update({
         where: { id: sr.id },
-        data: { status: 'COMPLETED', completedAt: new Date(), ...feeFields },
+        data: { status: 'COMPLETED', completedAt: new Date(), ...feeFields, ...artisanFeeFields },
         include,
       });
     });
@@ -458,6 +466,12 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
   // for later (see CLAUDE.md). The query such an endpoint would need:
   // ServiceRequest where status IN (USER_CANCELLED, ARTISAN_CANCELLED) AND
   // feeStatus = HELD.
+  //
+  // The ARTISAN's request fee is different: released right away when the
+  // USER cancels after the artisan accepted (ARTISAN_ACCEPTED/ARRIVED — the
+  // artisan did nothing wrong), but left HELD for admin review when the
+  // artisan cancels, or when the user cancels from ARTISAN_COMPLETED (that's
+  // rejecting the artisan's completion claim, i.e. a dispute).
   app.patch<{ Params: { id: string } }>('/:id/cancel', { preHandler: requireRole('user', 'artisan') }, async (req, reply) => {
     const parsed = reasonSchema.safeParse(req.body);
     const sr = await prisma.serviceRequest.findUnique({ where: { id: req.params.id } });
@@ -471,14 +485,28 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
       return reply.status(409).send(fail('INVALID_STATUS', `Cannot cancel a request already in status ${sr.status}.`));
     }
 
-    const updated = await prisma.serviceRequest.update({
-      where: { id: sr.id },
-      data: {
-        status: isUser ? 'USER_CANCELLED' : 'ARTISAN_CANCELLED',
-        cancelledBy: isUser ? 'USER' : 'ARTISAN',
-        cancellationReason: parsed.success ? (parsed.data.reason ?? null) : null,
-      },
-      include,
+    const releaseArtisanFee =
+      isUser &&
+      sr.artisanFeeStatus === 'HELD' &&
+      ['ARTISAN_ACCEPTED', 'ARTISAN_ARRIVED'].includes(sr.status) &&
+      sr.artisanId != null &&
+      sr.platformFeeArtisan != null;
+
+    const updated = await prisma.$transaction(async (tx) => {
+      if (releaseArtisanFee) {
+        const artisan = await tx.artisan.findUniqueOrThrow({ where: { id: sr.artisanId! } });
+        await releaseHeldFee(tx, artisan.walletId, sr.id, Number(sr.platformFeeArtisan));
+      }
+      return tx.serviceRequest.update({
+        where: { id: sr.id },
+        data: {
+          status: isUser ? 'USER_CANCELLED' : 'ARTISAN_CANCELLED',
+          cancelledBy: isUser ? 'USER' : 'ARTISAN',
+          cancellationReason: parsed.success ? (parsed.data.reason ?? null) : null,
+          ...(releaseArtisanFee ? { artisanFeeStatus: 'RELEASED' as const } : {}),
+        },
+        include,
+      });
     });
     return reply.send(ok(serialize(updated)));
   });
