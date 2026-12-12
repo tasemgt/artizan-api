@@ -8,7 +8,7 @@ import compress from '@fastify/compress';
 import multipart from '@fastify/multipart';
 import { PrismaClient } from '@prisma/client';
 import pino from 'pino';
-import { ensureProfileImageBucket, ensureVerificationDocumentsBucket } from './services/supabaseStorage';
+import { ensureProfileImageBucket, ensureVerificationDocumentsBucket, ensureChatImagesBucket } from './services/supabaseStorage';
 
 // ── Logger ────────────────────────────────────────────────────────────
 const logger = pino({
@@ -87,6 +87,7 @@ app.register(import('./routes/communities'),      { prefix: '/api/v1/communities
 app.register(import('./routes/serviceRequests'),  { prefix: '/api/v1/service-requests' });
 app.register(import('./routes/wallets'),          { prefix: '/api/v1/wallets' });
 app.register(import('./routes/notifications'),    { prefix: '/api/v1/notifications' });
+app.register(import('./routes/conversations'),    { prefix: '/api/v1/conversations' });
 app.register(import('./routes/admin'),            { prefix: '/api/v1/admin' });
 
 // ── Error handler ─────────────────────────────────────────────────────
@@ -111,6 +112,7 @@ async function start() {
     logger.info('Database connected');
     await ensureProfileImageBucket();
     await ensureVerificationDocumentsBucket();
+    await ensureChatImagesBucket();
     await app.listen({ port: PORT, host: '0.0.0.0' });
   } catch (err) {
     logger.error(err);

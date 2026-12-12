@@ -20,6 +20,7 @@ import { z } from 'zod';
 import { prisma } from '../server';
 import { ok, fail, generateAccessCode } from '../utils/helpers';
 import { publicProfile } from '../services/authService';
+import { linkConversationToRequest } from './conversations';
 import { requireUser, requireArtisan, requireRole } from '../middleware/auth';
 import {
   artisanRequestFeeNgn, availableBalance, holdFee, captureHeldFee, releaseHeldFee,
@@ -134,6 +135,14 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
       },
       include,
     });
+
+    // Attach the chat the user may already have started with this artisan
+    // after matching. Never fails the request itself.
+    try {
+      await linkConversationToRequest({ ...serviceRequest, artisanId });
+    } catch (e) {
+      req.log.error(e, 'linking conversation to request failed');
+    }
 
     return reply.status(201).send(ok(serialize(serviceRequest)));
   });

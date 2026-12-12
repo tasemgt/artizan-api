@@ -147,21 +147,21 @@ model User {
   createdAt           DateTime  @default(now())
   updatedAt           DateTime  @updatedAt
 
-  wallet              Wallet             @relation("UserWallet", fields: [walletId], references: [id])
-  serviceRequests     ServiceRequest[]   @relation("UserRequests")
-  chatMessages        ChatMessage[]      @relation("UserMessages")
-  ratingsGiven        Rating[]           @relation("RatingUser")
+  wallet          Wallet           @relation("UserWallet", fields: [walletId], references: [id])
+  serviceRequests ServiceRequest[] @relation("UserRequests")
+  conversations   Conversation[]
+  ratingsGiven    Rating[]         @relation("RatingUser")
 
   @@map("users")
 }
 
 model Artisan {
-  id                  String    @id @default(uuid())
+  id                  String                    @id @default(uuid())
   firstName           String
   lastName            String
-  username            String    @unique
-  email               String    @unique
-  phoneNumber         String    @unique
+  username            String                    @unique
+  email               String                    @unique
+  phoneNumber         String                    @unique
   passwordHash        String
   profileImageUrl     String?
   categoryId          String
@@ -172,9 +172,9 @@ model Artisan {
   gender              String?
   dateOfBirth         DateTime?
   geoLocation         Json?
-  rating              Float     @default(0)
-  totalRatings        Int       @default(0)
-  walletId            String    @unique
+  rating              Float                     @default(0)
+  totalRatings        Int                       @default(0)
+  walletId            String                    @unique
   emailVerifiedAt     DateTime?
   phoneVerifiedAt     DateTime?
   // Not yet acted on by anything — the admin dashboard that reviews
@@ -182,23 +182,23 @@ model Artisan {
   // new artisan to PENDING just gives that future dashboard something real
   // to query against from day one, instead of a retrofit later.
   verificationStatus  ArtisanVerificationStatus @default(PENDING)
-  cancellationStrikes Int       @default(0)
-  isAvailable         Boolean   @default(false)
-  isActive            Boolean   @default(true)
+  cancellationStrikes Int                       @default(0)
+  isAvailable         Boolean                   @default(false)
+  isActive            Boolean                   @default(true)
   fcmToken            String?
   deletedAt           DateTime?
-  createdAt           DateTime  @default(now())
-  updatedAt           DateTime  @updatedAt
+  createdAt           DateTime                  @default(now())
+  updatedAt           DateTime                  @updatedAt
 
-  category            Category              @relation(fields: [categoryId], references: [id])
-  wallet              Wallet                @relation("ArtisanWallet", fields: [walletId], references: [id])
-  serviceRequests     ServiceRequest[]      @relation("ArtisanRequests")
-  chatMessages        ChatMessage[]         @relation("ArtisanMessages")
-  ratingsReceived     Rating[]              @relation("RatingArtisan")
-  communityMemberships CommunityArtisan[]
-  bankAccounts        BankAccount[]
-  withdrawals         WithdrawalRequest[]
-  xpEvents            XpEvent[]
+  category              Category            @relation(fields: [categoryId], references: [id])
+  wallet                Wallet              @relation("ArtisanWallet", fields: [walletId], references: [id])
+  serviceRequests       ServiceRequest[]    @relation("ArtisanRequests")
+  conversations         Conversation[]
+  ratingsReceived       Rating[]            @relation("RatingArtisan")
+  communityMemberships  CommunityArtisan[]
+  bankAccounts          BankAccount[]
+  withdrawals           WithdrawalRequest[]
+  xpEvents              XpEvent[]
   verificationDocuments ArtisanDocument[]
 
   @@map("artisans")
@@ -213,7 +213,7 @@ model ArtisanDocument {
   id            String   @id @default(uuid())
   artisanId     String
   fileUrl       String
-  fileType      String   // "image/jpeg" | "application/pdf"
+  fileType      String // "image/jpeg" | "application/pdf"
   fileSizeBytes Int
   // Original picked filename (Fastify multipart part.filename) — nullable
   // because documents uploaded before this field existed have none. Shown
@@ -221,30 +221,31 @@ model ArtisanDocument {
   fileName      String?
   createdAt     DateTime @default(now())
 
-  artisan       Artisan  @relation(fields: [artisanId], references: [id])
+  artisan Artisan @relation(fields: [artisanId], references: [id])
 
   @@map("artisan_documents")
 }
 
 model Category {
-  id         String    @id @default(uuid())
-  name       String
-  imageUrl   String?
+  id             String   @id @default(uuid())
+  name           String
+  imageUrl       String?
   // Key into the mobile app's CategoryIcons map (e.g. "tailor", "plumber") —
   // matches artizan-app/src/constants/categories.ts's DUMMY_CATEGORIES so
   // real seeded rows render with the same icons as the User side's local list.
-  icon       String?
+  icon           String?
   // Was only a local, per-category value in DUMMY_CATEGORIES (never real) -
   // added here 2026-11-20 when the User side's matching flow moved off that
   // local list entirely, onto this real one. Seeded to match the exact
   // values DUMMY_CATEGORIES already had, by name.
-  platformFeeNgn Int   @default(500)
-  isActive   Boolean   @default(true)
-  sortOrder  Int       @default(0)
-  createdAt  DateTime  @default(now())
+  platformFeeNgn Int      @default(500)
+  isActive       Boolean  @default(true)
+  sortOrder      Int      @default(0)
+  createdAt      DateTime @default(now())
 
   artisans        Artisan[]
   serviceRequests ServiceRequest[]
+  conversations   Conversation[]
 
   @@map("categories")
 }
@@ -264,78 +265,78 @@ model Community {
   isActive         Boolean       @default(true)
   createdAt        DateTime      @default(now())
 
-  artisanMemberships  CommunityArtisan[]
-  communityAdmins     CommunityAdmin[]
-  serviceRequests     ServiceRequest[]
-  pointEvents         CommunityPoint[]
+  artisanMemberships CommunityArtisan[]
+  communityAdmins    CommunityAdmin[]
+  serviceRequests    ServiceRequest[]
+  pointEvents        CommunityPoint[]
 
   @@map("communities")
 }
 
 model CommunityArtisan {
-  id            String               @id @default(uuid())
-  communityId   String
-  artisanId     String
-  status        MembershipStatus     @default(PENDING_COMMUNITY_APPROVAL)
-  initiatedBy   MembershipInitiator
-  approvedAt    DateTime?
-  rejectedAt    DateTime?
-  createdAt     DateTime             @default(now())
+  id          String              @id @default(uuid())
+  communityId String
+  artisanId   String
+  status      MembershipStatus    @default(PENDING_COMMUNITY_APPROVAL)
+  initiatedBy MembershipInitiator
+  approvedAt  DateTime?
+  rejectedAt  DateTime?
+  createdAt   DateTime            @default(now())
 
-  community     Community @relation(fields: [communityId], references: [id])
-  artisan       Artisan   @relation(fields: [artisanId], references: [id])
+  community Community @relation(fields: [communityId], references: [id])
+  artisan   Artisan   @relation(fields: [artisanId], references: [id])
 
   @@unique([communityId, artisanId])
   @@map("community_artisans")
 }
 
 model CommunityAdmin {
-  id          String             @id @default(uuid())
-  communityId String
-  email       String             @unique
+  id           String             @id @default(uuid())
+  communityId  String
+  email        String             @unique
   passwordHash String
-  name        String
-  role        CommunityAdminRole @default(ADMIN)
-  isActive    Boolean            @default(true)
-  createdAt   DateTime           @default(now())
+  name         String
+  role         CommunityAdminRole @default(ADMIN)
+  isActive     Boolean            @default(true)
+  createdAt    DateTime           @default(now())
 
-  community   Community @relation(fields: [communityId], references: [id])
+  community Community @relation(fields: [communityId], references: [id])
 
   @@map("community_admins")
 }
 
 model CommunityPoint {
-  id              String   @id @default(uuid())
-  communityId     String
-  type            String   // REFERRAL | COMPLETION
-  amount          Int
-  artisanId       String?
+  id               String   @id @default(uuid())
+  communityId      String
+  type             String // REFERRAL | COMPLETION
+  amount           Int
+  artisanId        String?
   serviceRequestId String?
-  createdAt       DateTime @default(now())
+  createdAt        DateTime @default(now())
 
-  community       Community @relation(fields: [communityId], references: [id])
+  community Community @relation(fields: [communityId], references: [id])
 
   @@map("community_points")
 }
 
 model ServiceRequest {
-  id                    String         @id @default(uuid())
+  id                    String        @id @default(uuid())
   userId                String
   artisanId             String?
   categoryId            String
   communityId           String?
   communityNameFreeText String?
-  requestType           RequestType    @default(INDEPENDENT)
+  requestType           RequestType   @default(INDEPENDENT)
   accessCode            String?
   accessCodeExpiresAt   DateTime?
   accessCodeUsedAt      DateTime?
-  status                RequestStatus  @default(PENDING)
-  feeStatus             FeeStatus      @default(PENDING)
-  platformFeeUser       Decimal?       @db.Decimal(10, 2)
+  status                RequestStatus @default(PENDING)
+  feeStatus             FeeStatus     @default(PENDING)
+  platformFeeUser       Decimal?      @db.Decimal(10, 2)
   // The ARTISAN's own request fee (flat ARTISAN_REQUEST_FEE_NGN, ₦500 by
   // default), snapshotted at creation. Separate charge from the user's
   // platformFeeUser, with its own lifecycle in the artisanFee* fields below.
-  platformFeeArtisan    Decimal?       @db.Decimal(10, 2)
+  platformFeeArtisan    Decimal?      @db.Decimal(10, 2)
   // feeStatus/feeHeldAt/feeDeductedAt are the USER's fee only.
   // Set when the fee is escrowed on arrival (see Wallet.lockedAmount).
   feeHeldAt             DateTime?
@@ -344,7 +345,7 @@ model ServiceRequest {
   // /confirm, released if the USER cancels after accepting, left HELD
   // (pending admin review) if the artisan cancels or the user rejects the
   // artisan's completion claim.
-  artisanFeeStatus      FeeStatus      @default(PENDING)
+  artisanFeeStatus      FeeStatus     @default(PENDING)
   artisanFeeHeldAt      DateTime?
   artisanFeeDeductedAt  DateTime?
   // Real Service Trail timestamps — set on the real PATCH /:id/accept and
@@ -368,57 +369,89 @@ model ServiceRequest {
   completedAt           DateTime?
   firebasePath          String?
   deletedAt             DateTime?
-  createdAt             DateTime       @default(now())
-  updatedAt             DateTime       @updatedAt
+  createdAt             DateTime      @default(now())
+  updatedAt             DateTime      @updatedAt
 
-  user        User       @relation("UserRequests",    fields: [userId],     references: [id])
-  artisan     Artisan?   @relation("ArtisanRequests", fields: [artisanId],  references: [id])
-  category    Category   @relation(fields: [categoryId], references: [id])
-  community   Community? @relation(fields: [communityId], references: [id])
-  chatMessages ChatMessage[]
-  rating      Rating?
-  cancellationLogs CancellationLog[]
+  user               User                @relation("UserRequests", fields: [userId], references: [id])
+  artisan            Artisan?            @relation("ArtisanRequests", fields: [artisanId], references: [id])
+  category           Category            @relation(fields: [categoryId], references: [id])
+  community          Community?          @relation(fields: [communityId], references: [id])
+  conversation       Conversation?
+  rating             Rating?
+  cancellationLogs   CancellationLog[]
   walletTransactions WalletTransaction[] @relation("RequestTransactions")
 
   @@map("service_requests")
 }
 
+// A chat between one user and one artisan about one category. Starts as
+// soon as the user is matched (before any request exists); the user's next
+// POST /service-requests for that artisan + category links it to the request
+// (serviceRequestId). Read-only once that request finishes or is cancelled;
+// a later match of the same pair then starts a fresh conversation.
+model Conversation {
+  id                String    @id @default(uuid())
+  userId            String
+  artisanId         String
+  categoryId        String
+  serviceRequestId  String?   @unique
+  lastMessageAt     DateTime?
+  // Unread = messages from the other side newer than your own lastReadAt.
+  userLastReadAt    DateTime?
+  artisanLastReadAt DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  user           User            @relation(fields: [userId], references: [id])
+  artisan        Artisan         @relation(fields: [artisanId], references: [id])
+  category       Category        @relation(fields: [categoryId], references: [id])
+  serviceRequest ServiceRequest? @relation(fields: [serviceRequestId], references: [id])
+  messages       ChatMessage[]
+
+  @@index([userId])
+  @@index([artisanId])
+  @@map("conversations")
+}
+
+// senderId points at a User or an Artisan depending on senderType, so it has
+// no foreign key (one column can't satisfy FKs to both tables; the old
+// version of this model had exactly that bug, like Notification did).
 model ChatMessage {
-  id               String    @id @default(uuid())
-  serviceRequestId String
-  senderId         String
-  senderType       SenderType
-  message          String
-  sentAt           DateTime
-  createdAt        DateTime  @default(now())
+  id             String     @id @default(uuid())
+  conversationId String
+  senderType     SenderType
+  senderId       String
+  text           String?
+  // Path in the private chat-images bucket; served as a short-lived signed URL.
+  imagePath      String?
+  createdAt      DateTime   @default(now())
 
-  serviceRequest   ServiceRequest @relation(fields: [serviceRequestId], references: [id])
-  user             User?    @relation("UserMessages",    fields: [senderId], references: [id], map: "chat_user_fk")
-  artisan          Artisan? @relation("ArtisanMessages", fields: [senderId], references: [id], map: "chat_artisan_fk")
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 
+  @@index([conversationId, createdAt])
   @@map("chat_messages")
 }
 
 model Wallet {
-  id          String          @id @default(uuid())
-  ownerId     String
-  ownerType   WalletOwnerType
-  balance     Decimal         @default(0) @db.Decimal(12, 2)
+  id           String          @id @default(uuid())
+  ownerId      String
+  ownerType    WalletOwnerType
+  balance      Decimal         @default(0) @db.Decimal(12, 2)
   // Escrowed amount — held on PATCH /service-requests/:id/arrive, released
   // (and simultaneously deducted from balance) on /confirm. Available
   // balance for new spending = balance - lockedAmount, never raw balance.
   // Deliberately not released automatically if the request is cancelled
   // after a hold is placed — stays locked pending manual admin review (no
   // release endpoint exists yet, flagged for later).
-  lockedAmount Decimal        @default(0) @db.Decimal(12, 2)
-  xpPoints    Int             @default(0)
-  currency    String          @default("NGN")
-  isLocked    Boolean         @default(false)
-  createdAt   DateTime        @default(now())
-  updatedAt   DateTime        @updatedAt
+  lockedAmount Decimal         @default(0) @db.Decimal(12, 2)
+  xpPoints     Int             @default(0)
+  currency     String          @default("NGN")
+  isLocked     Boolean         @default(false)
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
 
-  userOwner    User?    @relation("UserWallet")
-  artisanOwner Artisan? @relation("ArtisanWallet")
+  userOwner    User?               @relation("UserWallet")
+  artisanOwner Artisan?            @relation("ArtisanWallet")
   transactions WalletTransaction[]
   withdrawals  WithdrawalRequest[]
   xpEvents     XpEvent[]
@@ -442,24 +475,24 @@ model WalletTransaction {
   metadata         Json?
   createdAt        DateTime       @default(now())
 
-  wallet          Wallet          @relation(fields: [walletId], references: [id])
-  serviceRequest  ServiceRequest? @relation("RequestTransactions", fields: [serviceRequestId], references: [id])
+  wallet         Wallet          @relation(fields: [walletId], references: [id])
+  serviceRequest ServiceRequest? @relation("RequestTransactions", fields: [serviceRequestId], references: [id])
 
   @@map("wallet_transactions")
 }
 
 model XpEvent {
-  id         String      @id @default(uuid())
-  walletId   String
-  ownerId    String
-  ownerType  WalletOwnerType
-  eventType  XpEventType
-  xpAmount   Int
+  id          String          @id @default(uuid())
+  walletId    String
+  ownerId     String
+  ownerType   WalletOwnerType
+  eventType   XpEventType
+  xpAmount    Int
   description String?
-  createdAt  DateTime    @default(now())
+  createdAt   DateTime        @default(now())
 
-  wallet     Wallet  @relation(fields: [walletId], references: [id])
-  artisan    Artisan? @relation(fields: [ownerId], references: [id], map: "xp_artisan_fk")
+  wallet  Wallet   @relation(fields: [walletId], references: [id])
+  artisan Artisan? @relation(fields: [ownerId], references: [id], map: "xp_artisan_fk")
 
   @@map("xp_events")
 }
@@ -469,30 +502,30 @@ model BankAccount {
   artisanId     String
   bankCode      String
   bankName      String
-  accountNumber String   // encrypted at application layer
+  accountNumber String // encrypted at application layer
   accountName   String
   isPrimary     Boolean  @default(false)
   createdAt     DateTime @default(now())
 
-  artisan       Artisan  @relation(fields: [artisanId], references: [id])
+  artisan Artisan @relation(fields: [artisanId], references: [id])
 
   @@map("bank_accounts")
 }
 
 model WithdrawalRequest {
-  id              String           @id @default(uuid())
-  artisanId       String
-  walletId        String
-  bankAccountId   String?
-  amount          Decimal          @db.Decimal(12, 2)
-  status          WithdrawalStatus @default(PENDING)
-  flutterwaveRef  String?
-  processedAt     DateTime?
-  failureReason   String?
-  createdAt       DateTime         @default(now())
+  id             String           @id @default(uuid())
+  artisanId      String
+  walletId       String
+  bankAccountId  String?
+  amount         Decimal          @db.Decimal(12, 2)
+  status         WithdrawalStatus @default(PENDING)
+  flutterwaveRef String?
+  processedAt    DateTime?
+  failureReason  String?
+  createdAt      DateTime         @default(now())
 
-  artisan         Artisan          @relation(fields: [artisanId], references: [id])
-  wallet          Wallet           @relation(fields: [walletId], references: [id])
+  artisan Artisan @relation(fields: [artisanId], references: [id])
+  wallet  Wallet  @relation(fields: [walletId], references: [id])
 
   @@map("withdrawal_requests")
 }
@@ -506,22 +539,22 @@ model Rating {
   comment          String?
   createdAt        DateTime @default(now())
 
-  serviceRequest   ServiceRequest @relation(fields: [serviceRequestId], references: [id])
-  user             User    @relation("RatingUser",    fields: [userId],    references: [id])
-  artisan          Artisan @relation("RatingArtisan", fields: [artisanId], references: [id])
+  serviceRequest ServiceRequest @relation(fields: [serviceRequestId], references: [id])
+  user           User           @relation("RatingUser", fields: [userId], references: [id])
+  artisan        Artisan        @relation("RatingArtisan", fields: [artisanId], references: [id])
 
   @@map("ratings")
 }
 
 model CancellationLog {
-  id               String   @id @default(uuid())
-  requestId        String
-  cancelledBy      String
-  reason           String?
-  strikeApplied    Boolean  @default(false)
-  createdAt        DateTime @default(now())
+  id            String   @id @default(uuid())
+  requestId     String
+  cancelledBy   String
+  reason        String?
+  strikeApplied Boolean  @default(false)
+  createdAt     DateTime @default(now())
 
-  serviceRequest   ServiceRequest @relation(fields: [requestId], references: [id])
+  serviceRequest ServiceRequest @relation(fields: [requestId], references: [id])
 
   @@map("cancellation_logs")
 }
@@ -546,26 +579,26 @@ model AdminUser {
 // impossible to insert a Notification row for anyone, fixed 2026-09-05.
 // Query by recipientId + recipientType directly instead of relation includes.
 model Notification {
-  id            String   @id @default(uuid())
+  id            String    @id @default(uuid())
   recipientId   String
   recipientType String
   title         String
   body          String
   data          Json?
   readAt        DateTime?
-  createdAt     DateTime @default(now())
+  createdAt     DateTime  @default(now())
 
   @@map("notifications")
 }
 
 model OtpCode {
-  id        String   @id @default(uuid())
+  id        String    @id @default(uuid())
   email     String
   code      String
-  purpose   String   // "verify" | "reset"
+  purpose   String // "verify" | "reset"
   expiresAt DateTime
   usedAt    DateTime?
-  createdAt DateTime @default(now())
+  createdAt DateTime  @default(now())
 
   @@index([email, purpose])
   @@map("otp_codes")

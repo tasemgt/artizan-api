@@ -116,3 +116,58 @@ export async function uploadVerificationDocument({
 
   return path;
 }
+
+// ── Chat images ─────────────────────────────────────────────────────────
+// PRIVATE bucket: a photo sent in a chat should only be visible to the two
+// people in that conversation, so the API hands out short-lived signed URLs
+// (see routes/conversations.ts) instead of public ones.
+const CHAT_IMAGES_BUCKET = 'chat-images';
+export const CHAT_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+export async function ensureChatImagesBucket(): Promise<void> {
+  if (!supabase) return;
+  const { data: buckets, error: listError } = await supabase.storage.listBuckets();
+  if (listError) {
+    console.error('[supabaseStorage] Could not list buckets:', listError.message);
+    return;
+  }
+  if (buckets?.some((b) => b.name === CHAT_IMAGES_BUCKET)) return;
+
+  const { error: createError } = await supabase.storage.createBucket(CHAT_IMAGES_BUCKET, {
+    public: false,
+    fileSizeLimit: '5MB',
+    allowedMimeTypes: [...CHAT_IMAGE_TYPES],
+  });
+  if (createError) {
+    console.error('[supabaseStorage] Could not create chat images bucket:', createError.message);
+  }
+}
+
+// Returns the storage PATH (bucket is private). Throws on failure.
+export async function uploadChatImage(
+  { buffer, contentType, conversationId }: { buffer: Buffer; contentType: string; conversationId: string },
+): Promise<string> {
+  if (!supabase) {
+    throw new Error('Supabase Storage is not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing).');
+  }
+  const extension = contentType === 'image/png' ? 'png' : contentType === 'image/webp' ? 'webp' : 'jpg';
+  const path = `${conversationId}/${Date.now()}-${crypto.randomUUID()}.${extension}`;
+  const { error } = await supabase.storage.from(CHAT_IMAGES_BUCKET).upload(path, buffer, { contentType, upsert: false });
+  if (error) throw new Error(`Upload failed: ${error.message}`);
+  return path;
+}
+
+// Signed URLs for many paths at once; a path that fails to sign maps to null.
+export async function signChatImageUrls(paths: string[], expiresInSec = 60 * 60): Promise<Map<string, string | null>> {
+  const result = new Map<string, string | null>();
+  if (!supabase || paths.length === 0) return result;
+  const { data, error } = await supabase.storage.from(CHAT_IMAGES_BUCKET).createSignedUrls(paths, expiresInSec);
+  if (error) {
+    console.error('[supabaseStorage] Could not sign chat image URLs:', error.message);
+    return result;
+  }
+  for (const row of data ?? []) {
+    if (row.path) result.set(row.path, row.signedUrl ?? null);
+  }
+  return result;
+}
