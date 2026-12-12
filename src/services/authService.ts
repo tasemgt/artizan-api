@@ -26,6 +26,15 @@ export function sanitiseUser(user: any) {
   return safe;
 }
 
+// For a profile shown to the OTHER party (a user seeing an artisan, or an
+// artisan seeing their client): also drops the email address, which only the
+// account owner (and admins) should see. Phone and address stay; they're
+// shown on purpose once matched.
+export function publicProfile(person: any) {
+  const { passwordHash, email, emailVerifiedAt, ...safe } = person;
+  return safe;
+}
+
 // ── Create wallet for new user/artisan ───────────────────────────────
 export async function createWallet(ownerId: string, ownerType: 'USER' | 'ARTISAN') {
   return prisma.wallet.create({

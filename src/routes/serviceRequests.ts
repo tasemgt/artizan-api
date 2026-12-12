@@ -19,7 +19,7 @@ import { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../server';
 import { ok, fail, generateAccessCode } from '../utils/helpers';
-import { sanitiseUser } from '../services/authService';
+import { publicProfile } from '../services/authService';
 import { requireUser, requireArtisan, requireRole } from '../middleware/auth';
 import {
   artisanRequestFeeNgn, availableBalance, holdFee, captureHeldFee, releaseHeldFee,
@@ -73,8 +73,8 @@ const includeForUserHistory = {
 function serialize(sr: any) {
   return {
     ...sr,
-    user: sr.user ? sanitiseUser(sr.user) : sr.user,
-    artisan: sr.artisan ? sanitiseUser(sr.artisan) : sr.artisan,
+    user: sr.user ? publicProfile(sr.user) : sr.user,
+    artisan: sr.artisan ? publicProfile(sr.artisan) : sr.artisan,
     // Prisma Decimal serializes to a string by default - the mobile
     // ApiServiceRequest type declares these as `number | null`.
     platformFeeUser: sr.platformFeeUser != null ? Number(sr.platformFeeUser) : null,

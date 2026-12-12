@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../server';
 import { ok, fail, parsePagination, paginationMeta, haversineKm } from '../utils/helpers';
-import { sanitiseUser } from '../services/authService';
+import { sanitiseUser, publicProfile } from '../services/authService';
 import { requireArtisan, requireAdmin, requireUser } from '../middleware/auth';
 import { uploadProfileImage, uploadVerificationDocument } from '../services/supabaseStorage';
 import { artisanRequestFeeNgn, availableBalance } from '../services/artisanFee';
@@ -97,7 +97,7 @@ const artisansRoutes: FastifyPluginAsync = async (app) => {
       .filter((x): x is NonNullable<typeof x> => x !== null && x.distanceKm <= radiusKm)
       .sort((a, b) => a.distanceKm - b.distanceKm)
       .map(({ artisan, distanceKm }) => ({
-        ...sanitiseUser(artisan),
+        ...publicProfile(artisan),
         distanceKm: Math.round(distanceKm * 10) / 10,
       }));
 
