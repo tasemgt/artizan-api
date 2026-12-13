@@ -30,77 +30,110 @@ const textSchema = z.object({ text: z.string().trim().min(1).max(MAX_TEXT) });
 type Side = 'USER' | 'ARTISAN';
 const sideOf = (req: FastifyRequest): Side => (req.authUser.role === 'artisan' ? 'ARTISAN' : 'USER');
 
-const conversationInclude = {
-  user: true,
-  artisan: true,
-  category: { select: { id: true, name: true, icon: true } },
-  serviceRequest: { select: { id: true, status: true } },
-} as const;
+// The server and the database are far apart, so every query costs a long
+// round trip. Lookups here are batched and run in parallel: any endpoint
+// needs at most two rounds of queries before it can answer.
 
-type LoadedConversation = NonNullable<Awaited<ReturnType<typeof loadConversation>>>;
+type ConvRow = NonNullable<Awaited<ReturnType<typeof prisma.conversation.findUnique>>>;
 
-function loadConversation(id: string) {
-  return prisma.conversation.findUnique({ where: { id }, include: conversationInclude });
-}
-
-const isClosed = (c: { serviceRequest: { status: string } | null }) =>
-  !!c.serviceRequest && (TERMINAL_REQUEST_STATUSES as readonly string[]).includes(c.serviceRequest.status);
+const isTerminal = (status: string | null | undefined) =>
+  !!status && (TERMINAL_REQUEST_STATUSES as readonly string[]).includes(status);
 
 const isMember = (c: { userId: string; artisanId: string }, req: FastifyRequest) =>
   sideOf(req) === 'USER' ? c.userId === req.authUser.id : c.artisanId === req.authUser.id;
 
-// Only what the chat UI needs about the other person: never email etc.
-function counterpartOf(c: LoadedConversation, side: Side) {
-  if (side === 'USER') {
-    const a = c.artisan;
-    return {
-      id: a.id, firstName: a.firstName, lastName: a.lastName,
-      profileImageUrl: a.profileImageUrl, phoneNumber: a.phoneNumber,
-      isOnline: a.isAvailable,
-    };
-  }
-  const u = c.user;
-  return {
-    id: u.id, firstName: u.firstName, lastName: u.lastName,
-    profileImageUrl: u.profileImageUrl, phoneNumber: u.phoneNumber,
-    isOnline: null,
-  };
+// Status of the request a conversation is linked to, in one query.
+const linkedRequestStatus = (conversationId: string) =>
+  prisma.serviceRequest
+    .findFirst({ where: { conversation: { id: conversationId } }, select: { status: true } })
+    .then((sr) => sr?.status ?? null);
+
+const counterpartSelect = { id: true, firstName: true, lastName: true, profileImageUrl: true, phoneNumber: true } as const;
+
+interface StatsRow {
+  id: string;
+  unreadCount: number;
+  lastText: string | null;
+  lastImagePath: string | null;
+  lastSenderType: 'USER' | 'ARTISAN' | null;
+  lastCreatedAt: Date | null;
 }
 
-function unreadWhere(c: { id: string; userLastReadAt: Date | null; artisanLastReadAt: Date | null }, side: Side) {
-  const lastRead = side === 'USER' ? c.userLastReadAt : c.artisanLastReadAt;
-  return {
-    conversationId: c.id,
-    senderType: side === 'USER' ? ('ARTISAN' as const) : ('USER' as const),
-    ...(lastRead ? { createdAt: { gt: lastRead } } : {}),
-  };
+// Unread count + last message for many conversations in one query. Unread =
+// messages from the other side newer than the caller's own lastReadAt.
+function conversationStats(ids: string[], side: Side): Promise<StatsRow[]> {
+  if (!ids.length) return Promise.resolve([]);
+  const lastReadColumn = side === 'USER' ? '"userLastReadAt"' : '"artisanLastReadAt"';
+  const otherSide: Side = side === 'USER' ? 'ARTISAN' : 'USER';
+  return prisma.$queryRawUnsafe<StatsRow[]>(
+    `SELECT c.id,
+       (SELECT COUNT(*) FROM chat_messages m
+         WHERE m."conversationId" = c.id AND m."senderType"::text = $2
+           AND (c.${lastReadColumn} IS NULL OR m."createdAt" > c.${lastReadColumn}))::int AS "unreadCount",
+       lm.text AS "lastText", lm."imagePath" AS "lastImagePath",
+       lm."senderType"::text AS "lastSenderType", lm."createdAt" AS "lastCreatedAt"
+     FROM conversations c
+     LEFT JOIN LATERAL (
+       SELECT m.text, m."imagePath", m."senderType", m."createdAt" FROM chat_messages m
+       WHERE m."conversationId" = c.id ORDER BY m."createdAt" DESC LIMIT 1
+     ) lm ON TRUE
+     WHERE c.id = ANY($1::text[])`,
+    ids, otherSide,
+  );
 }
 
-async function summarize(c: LoadedConversation, side: Side) {
-  const [unreadCount, last] = await Promise.all([
-    prisma.chatMessage.count({ where: unreadWhere(c, side) }),
-    prisma.chatMessage.findFirst({ where: { conversationId: c.id }, orderBy: { createdAt: 'desc' } }),
+// Everything the app shows about conversations, for many rows in one round.
+async function buildSummaries(rows: ConvRow[], side: Side) {
+  if (!rows.length) return [];
+  const uniq = (xs: (string | null)[]) => [...new Set(xs.filter((x): x is string => !!x))];
+  const [people, categories, requests, stats] = await Promise.all([
+    side === 'USER'
+      ? prisma.artisan.findMany({ where: { id: { in: uniq(rows.map((r) => r.artisanId)) } }, select: { ...counterpartSelect, isAvailable: true } })
+      : prisma.user.findMany({ where: { id: { in: uniq(rows.map((r) => r.userId)) } }, select: counterpartSelect }),
+    prisma.category.findMany({ where: { id: { in: uniq(rows.map((r) => r.categoryId)) } }, select: { id: true, name: true, icon: true } }),
+    prisma.serviceRequest.findMany({ where: { id: { in: uniq(rows.map((r) => r.serviceRequestId)) } }, select: { id: true, status: true } }),
+    conversationStats(rows.map((r) => r.id), side),
   ]);
-  return {
-    id: c.id,
-    userId: c.userId,
-    artisanId: c.artisanId,
-    categoryId: c.categoryId,
-    category: c.category,
-    serviceRequestId: c.serviceRequestId,
-    requestStatus: c.serviceRequest?.status ?? null,
-    isClosed: isClosed(c),
-    counterpart: counterpartOf(c, side),
-    lastMessage: last
-      ? { text: last.text, hasImage: !!last.imagePath, senderType: last.senderType, createdAt: last.createdAt }
-      : null,
-    lastMessageAt: c.lastMessageAt,
-    unreadCount,
-    createdAt: c.createdAt,
-  };
+  const byId = <T extends { id: string }>(xs: T[]) => new Map(xs.map((x) => [x.id, x]));
+  const peopleById = byId(people as (typeof people[number] & { isAvailable?: boolean })[]);
+  const categoriesById = byId(categories);
+  const requestsById = byId(requests);
+  const statsById = byId(stats);
+
+  return rows.map((c) => {
+    const person = peopleById.get(side === 'USER' ? c.artisanId : c.userId);
+    const status = c.serviceRequestId ? requestsById.get(c.serviceRequestId)?.status ?? null : null;
+    const s = statsById.get(c.id);
+    return {
+      id: c.id,
+      userId: c.userId,
+      artisanId: c.artisanId,
+      categoryId: c.categoryId,
+      category: categoriesById.get(c.categoryId) ?? null,
+      serviceRequestId: c.serviceRequestId,
+      requestStatus: status,
+      isClosed: isTerminal(status),
+      // Only what the chat UI needs about the other person: never email etc.
+      counterpart: person
+        ? {
+            id: person.id, firstName: person.firstName, lastName: person.lastName,
+            profileImageUrl: person.profileImageUrl, phoneNumber: person.phoneNumber,
+            isOnline: side === 'USER' ? (person as { isAvailable?: boolean }).isAvailable ?? null : null,
+          }
+        : null,
+      lastMessage: s?.lastCreatedAt
+        ? { text: s.lastText, hasImage: !!s.lastImagePath, senderType: s.lastSenderType, createdAt: s.lastCreatedAt }
+        : null,
+      lastMessageAt: c.lastMessageAt,
+      unreadCount: s?.unreadCount ?? 0,
+      createdAt: c.createdAt,
+    };
+  });
 }
 
-async function serializeMessages(rows: { id: string; senderType: string; senderId: string; text: string | null; imagePath: string | null; createdAt: Date }[]) {
+type MessageRow = { id: string; senderType: string; senderId: string; text: string | null; imagePath: string | null; createdAt: Date };
+
+async function serializeMessages(rows: MessageRow[]) {
   const signed = await signChatImageUrls(rows.filter((m) => m.imagePath).map((m) => m.imagePath!));
   return rows.map((m) => ({
     id: m.id,
@@ -112,48 +145,85 @@ async function serializeMessages(rows: { id: string; senderType: string; senderI
   }));
 }
 
+// Oldest first. With `after`, only newer messages (the poll); otherwise the
+// latest 200.
+async function fetchMessages(conversationId: string, after: Date | null): Promise<MessageRow[]> {
+  if (after) {
+    return prisma.chatMessage.findMany({
+      where: { conversationId, createdAt: { gt: after } }, orderBy: { createdAt: 'asc' }, take: 200,
+    });
+  }
+  return (await prisma.chatMessage.findMany({
+    where: { conversationId }, orderBy: { createdAt: 'desc' }, take: 200,
+  })).reverse();
+}
+
+// The summary, plus the latest messages when the app asks for them
+// (?includeMessages=1), so opening a chat is a single request.
+async function respondWithConversation(row: ConvRow, side: Side, includeMessages: boolean) {
+  const [[summary], messages] = await Promise.all([
+    buildSummaries([row], side),
+    includeMessages ? fetchMessages(row.id, null).then(serializeMessages) : Promise.resolve(undefined),
+  ]);
+  return includeMessages ? { ...summary, messages } : summary;
+}
+
+const wantsMessages = (req: FastifyRequest) => (req.query as { includeMessages?: string })?.includeMessages === '1';
+
+// Membership + open/closed for the send routes, in one round.
+async function loadForSend(id: string) {
+  const [row, status] = await Promise.all([
+    prisma.conversation.findUnique({ where: { id } }),
+    linkedRequestStatus(id),
+  ]);
+  return row ? { row, isClosed: isTerminal(status) } : null;
+}
+
 // Shared by the text and image send routes.
-async function sendMessage(
-  c: LoadedConversation, req: FastifyRequest, content: { text: string | null; imagePath: string | null },
-) {
+async function sendMessage(row: ConvRow, req: FastifyRequest, content: { text: string | null; imagePath: string | null }) {
   const side = sideOf(req);
   const recipientSide: Side = side === 'USER' ? 'ARTISAN' : 'USER';
-
-  // Notify only on the first unread message, not on every one.
-  const recipientHadUnread = (await prisma.chatMessage.count({ where: unreadWhere(c, recipientSide) })) > 0;
+  const recipientLastRead = recipientSide === 'USER' ? row.userLastReadAt : row.artisanLastReadAt;
 
   const now = new Date();
-  const message = await prisma.$transaction(async (tx) => {
-    const created = await tx.chatMessage.create({
-      data: { conversationId: c.id, senderType: side, senderId: req.authUser.id, ...content, createdAt: now },
-    });
-    await tx.conversation.update({
-      where: { id: c.id },
+  const [recipientHadUnread, , created] = await Promise.all([
+    // Notify only on the first unread message, not on every one.
+    prisma.chatMessage.count({
+      where: {
+        conversationId: row.id, senderType: side,
+        // Runs alongside the insert below, so never count the new message.
+        createdAt: { lt: now, ...(recipientLastRead ? { gt: recipientLastRead } : {}) },
+      },
+    }).then((n) => n > 0),
+    prisma.conversation.update({
+      where: { id: row.id },
       data: { lastMessageAt: now, ...(side === 'USER' ? { userLastReadAt: now } : { artisanLastReadAt: now }) },
-    });
-    return created;
-  });
+    }),
+    prisma.chatMessage.create({
+      data: { conversationId: row.id, senderType: side, senderId: req.authUser.id, ...content, createdAt: now },
+    }),
+  ]);
 
   if (!recipientHadUnread) {
-    const sender = side === 'USER' ? c.user : c.artisan;
-    const preview = content.text ? content.text.slice(0, 120) : 'Sent a photo';
-    try {
-      await prisma.notification.create({
+    // Not awaited: the sender shouldn't wait on the notification, and a
+    // failed notification must never fail the send itself.
+    const senderName = side === 'USER'
+      ? prisma.user.findUnique({ where: { id: row.userId }, select: { firstName: true } })
+      : prisma.artisan.findUnique({ where: { id: row.artisanId }, select: { firstName: true } });
+    void senderName
+      .then((sender) => prisma.notification.create({
         data: {
-          recipientId: recipientSide === 'USER' ? c.userId : c.artisanId,
+          recipientId: recipientSide === 'USER' ? row.userId : row.artisanId,
           recipientType: recipientSide,
-          title: `New message from ${sender.firstName}`,
-          body: preview,
-          data: { type: 'CHAT_MESSAGE', conversationId: c.id },
+          title: `New message from ${sender?.firstName ?? 'someone'}`,
+          body: content.text ? content.text.slice(0, 120) : 'Sent a photo',
+          data: { type: 'CHAT_MESSAGE', conversationId: row.id },
         },
-      });
-    } catch (e) {
-      // A failed notification must never fail the send itself.
-      req.log.error(e, 'chat notification failed');
-    }
+      }))
+      .catch((e) => req.log.error(e, 'chat notification failed'));
   }
 
-  return (await serializeMessages([message]))[0];
+  return (await serializeMessages([created]))[0];
 }
 
 // Links the user's open, not-yet-linked conversation with this artisan +
@@ -178,22 +248,22 @@ const conversationsRoutes: FastifyPluginAsync = async (app) => {
       return reply.status(400).send(fail('VALIDATION_ERROR', 'artisanId and categoryId are required.', parsed.error.flatten().fieldErrors));
     }
     const { artisanId, categoryId } = parsed.data;
-    const artisan = await prisma.artisan.findUnique({ where: { id: artisanId } });
+    const [artisan, existing] = await Promise.all([
+      prisma.artisan.findUnique({ where: { id: artisanId }, select: { deletedAt: true } }),
+      // An open one is either not yet linked to a request, or linked to one
+      // that is still in progress.
+      prisma.conversation.findFirst({
+        where: {
+          userId: req.authUser.id, artisanId, categoryId,
+          OR: [
+            { serviceRequestId: null },
+            { serviceRequest: { status: { notIn: [...TERMINAL_REQUEST_STATUSES] } } },
+          ],
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+    ]);
     if (!artisan || artisan.deletedAt) return reply.status(404).send(fail('NOT_FOUND', 'Artisan not found.'));
-
-    // An open one is either not yet linked to a request, or linked to one
-    // that is still in progress.
-    const existing = await prisma.conversation.findFirst({
-      where: {
-        userId: req.authUser.id, artisanId, categoryId,
-        OR: [
-          { serviceRequestId: null },
-          { serviceRequest: { status: { notIn: [...TERMINAL_REQUEST_STATUSES] } } },
-        ],
-      },
-      orderBy: { createdAt: 'desc' },
-      include: conversationInclude,
-    });
     // No chat yet, but a request to this artisan may already be in progress:
     // link the new chat to it so both sides end up in the same conversation.
     const activeRequest = existing ? null : await prisma.serviceRequest.findFirst({
@@ -205,9 +275,8 @@ const conversationsRoutes: FastifyPluginAsync = async (app) => {
     });
     const conversation = existing ?? await prisma.conversation.create({
       data: { userId: req.authUser.id, artisanId, categoryId, serviceRequestId: activeRequest?.id ?? null },
-      include: conversationInclude,
     });
-    return reply.status(existing ? 200 : 201).send(ok(await summarize(conversation, 'USER')));
+    return reply.status(existing ? 200 : 201).send(ok(await respondWithConversation(conversation, 'USER', wantsMessages(req))));
   });
 
   // ── POST /by-request — either side: the conversation linked to a service
@@ -217,25 +286,25 @@ const conversationsRoutes: FastifyPluginAsync = async (app) => {
   app.post('/by-request', { preHandler: requireUserOrArtisan }, async (req, reply) => {
     const parsed = z.object({ serviceRequestId: z.string().uuid() }).safeParse(req.body);
     if (!parsed.success) return reply.status(400).send(fail('VALIDATION_ERROR', 'serviceRequestId is required.'));
-    const sr = await prisma.serviceRequest.findUnique({ where: { id: parsed.data.serviceRequestId } });
+    const [sr, linked] = await Promise.all([
+      prisma.serviceRequest.findUnique({ where: { id: parsed.data.serviceRequestId } }),
+      prisma.conversation.findUnique({ where: { serviceRequestId: parsed.data.serviceRequestId } }),
+    ]);
     if (!sr || sr.deletedAt || !sr.artisanId) return reply.status(404).send(fail('NOT_FOUND', 'Request not found.'));
     const side = sideOf(req);
     const mine = side === 'USER' ? sr.userId === req.authUser.id : sr.artisanId === req.authUser.id;
     if (!mine) return reply.status(403).send(fail('FORBIDDEN', 'Not your request.'));
 
-    let conversation = await prisma.conversation.findUnique({
-      where: { serviceRequestId: sr.id }, include: conversationInclude,
-    });
+    let conversation = linked;
     if (!conversation) {
       if ((TERMINAL_REQUEST_STATUSES as readonly string[]).includes(sr.status)) {
         return reply.status(404).send(fail('NO_CONVERSATION', 'No messages were exchanged for this request.'));
       }
       conversation = await prisma.conversation.create({
         data: { userId: sr.userId, artisanId: sr.artisanId, categoryId: sr.categoryId, serviceRequestId: sr.id },
-        include: conversationInclude,
       });
     }
-    return reply.send(ok(await summarize(conversation, side)));
+    return reply.send(ok(await respondWithConversation(conversation, side, wantsMessages(req))));
   });
 
   // ── GET / — the caller's conversations, newest activity first. Empty
@@ -251,39 +320,37 @@ const conversationsRoutes: FastifyPluginAsync = async (app) => {
       },
       orderBy: [{ lastMessageAt: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }],
       take: 100,
-      include: conversationInclude,
     });
-    return reply.send(ok(await Promise.all(rows.map((c) => summarize(c, side)))));
+    return reply.send(ok(await buildSummaries(rows, side)));
   });
 
-  // ── GET /:id — one conversation's summary.
+  // ── GET /:id — one conversation's summary (?includeMessages=1 adds the
+  // latest messages).
   app.get<{ Params: { id: string } }>('/:id', { preHandler: requireUserOrArtisan }, async (req, reply) => {
-    const c = await loadConversation(req.params.id);
+    const c = await prisma.conversation.findUnique({ where: { id: req.params.id } });
     if (!c) return reply.status(404).send(fail('NOT_FOUND', 'Conversation not found.'));
     if (!isMember(c, req)) return reply.status(403).send(fail('FORBIDDEN', 'Not your conversation.'));
-    return reply.send(ok(await summarize(c, sideOf(req))));
+    return reply.send(ok(await respondWithConversation(c, sideOf(req), wantsMessages(req))));
   });
 
   // ── GET /:id/messages — oldest first. ?after=<ISO time> returns only newer
   // messages (the poll); without it, the latest 200.
   app.get<{ Params: { id: string }; Querystring: { after?: string } }>(
     '/:id/messages', { preHandler: requireUserOrArtisan }, async (req, reply) => {
-      const c = await loadConversation(req.params.id);
-      if (!c) return reply.status(404).send(fail('NOT_FOUND', 'Conversation not found.'));
-      if (!isMember(c, req)) return reply.status(403).send(fail('FORBIDDEN', 'Not your conversation.'));
-
       const after = req.query.after ? new Date(req.query.after) : null;
       if (after && Number.isNaN(after.getTime())) {
         return reply.status(400).send(fail('VALIDATION_ERROR', '`after` must be an ISO date.'));
       }
-      const rows = after
-        ? await prisma.chatMessage.findMany({
-            where: { conversationId: c.id, createdAt: { gt: after } }, orderBy: { createdAt: 'asc' }, take: 200,
-          })
-        : (await prisma.chatMessage.findMany({
-            where: { conversationId: c.id }, orderBy: { createdAt: 'desc' }, take: 200,
-          })).reverse();
-      return reply.send(ok(await serializeMessages(rows), { isClosed: isClosed(c) }));
+      // One round: the messages are fetched alongside the membership check
+      // and only returned if it passes.
+      const [c, status, rows] = await Promise.all([
+        prisma.conversation.findUnique({ where: { id: req.params.id }, select: { userId: true, artisanId: true } }),
+        linkedRequestStatus(req.params.id),
+        fetchMessages(req.params.id, after),
+      ]);
+      if (!c) return reply.status(404).send(fail('NOT_FOUND', 'Conversation not found.'));
+      if (!isMember(c, req)) return reply.status(403).send(fail('FORBIDDEN', 'Not your conversation.'));
+      return reply.send(ok(await serializeMessages(rows), { isClosed: isTerminal(status) }));
     },
   );
 
@@ -293,22 +360,23 @@ const conversationsRoutes: FastifyPluginAsync = async (app) => {
     if (!parsed.success) {
       return reply.status(400).send(fail('VALIDATION_ERROR', `Message must be 1-${MAX_TEXT} characters.`));
     }
-    const c = await loadConversation(req.params.id);
-    if (!c) return reply.status(404).send(fail('NOT_FOUND', 'Conversation not found.'));
-    if (!isMember(c, req)) return reply.status(403).send(fail('FORBIDDEN', 'Not your conversation.'));
-    if (isClosed(c)) return reply.status(409).send(fail('CONVERSATION_CLOSED', 'This conversation has ended.'));
+    const loaded = await loadForSend(req.params.id);
+    if (!loaded) return reply.status(404).send(fail('NOT_FOUND', 'Conversation not found.'));
+    if (!isMember(loaded.row, req)) return reply.status(403).send(fail('FORBIDDEN', 'Not your conversation.'));
+    if (loaded.isClosed) return reply.status(409).send(fail('CONVERSATION_CLOSED', 'This conversation has ended.'));
 
-    const message = await sendMessage(c, req, { text: parsed.data.text, imagePath: null });
+    const message = await sendMessage(loaded.row, req, { text: parsed.data.text, imagePath: null });
     return reply.status(201).send(ok(message));
   });
 
   // ── POST /:id/messages/image — multipart: one image (`file`), optional
   // `text` caption. jpg/png/webp, 5MB (the multipart limit in server.ts).
   app.post<{ Params: { id: string } }>('/:id/messages/image', { preHandler: requireUserOrArtisan }, async (req, reply) => {
-    const c = await loadConversation(req.params.id);
-    if (!c) return reply.status(404).send(fail('NOT_FOUND', 'Conversation not found.'));
-    if (!isMember(c, req)) return reply.status(403).send(fail('FORBIDDEN', 'Not your conversation.'));
-    if (isClosed(c)) return reply.status(409).send(fail('CONVERSATION_CLOSED', 'This conversation has ended.'));
+    const loaded = await loadForSend(req.params.id);
+    if (!loaded) return reply.status(404).send(fail('NOT_FOUND', 'Conversation not found.'));
+    if (!isMember(loaded.row, req)) return reply.status(403).send(fail('FORBIDDEN', 'Not your conversation.'));
+    if (loaded.isClosed) return reply.status(409).send(fail('CONVERSATION_CLOSED', 'This conversation has ended.'));
+    const c = loaded.row;
 
     let imagePath: string | null = null;
     let caption: string | null = null;
@@ -341,14 +409,14 @@ const conversationsRoutes: FastifyPluginAsync = async (app) => {
 
   // ── POST /:id/read — mark everything up to now as read for the caller.
   app.post<{ Params: { id: string } }>('/:id/read', { preHandler: requireUserOrArtisan }, async (req, reply) => {
-    const c = await prisma.conversation.findUnique({ where: { id: req.params.id } });
-    if (!c) return reply.status(404).send(fail('NOT_FOUND', 'Conversation not found.'));
-    if (!isMember(c, req)) return reply.status(403).send(fail('FORBIDDEN', 'Not your conversation.'));
     const now = new Date();
-    await prisma.conversation.update({
-      where: { id: c.id },
-      data: sideOf(req) === 'USER' ? { userLastReadAt: now } : { artisanLastReadAt: now },
+    const isUser = sideOf(req) === 'USER';
+    // One query: only updates if the caller is in this conversation.
+    const { count } = await prisma.conversation.updateMany({
+      where: { id: req.params.id, ...(isUser ? { userId: req.authUser.id } : { artisanId: req.authUser.id }) },
+      data: isUser ? { userLastReadAt: now } : { artisanLastReadAt: now },
     });
+    if (count === 0) return reply.status(404).send(fail('NOT_FOUND', 'Conversation not found.'));
     return reply.send(ok({ readAt: now }));
   });
 };
