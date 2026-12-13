@@ -12,15 +12,19 @@
 //   (ARTISAN_ACCEPTED / ARTISAN_ARRIVED).
 // - Left HELD, pending admin review, if the artisan cancels, or if the user
 //   rejects the artisan's completion claim (cancel from ARTISAN_COMPLETED)
-//   — that's the dispute case. No admin release endpoint exists yet.
+//   — that's the dispute case. A super admin settles it from the dashboard
+//   (POST /admin/service-requests/:id/settle-fee).
 
 import { Prisma } from '@prisma/client';
+import { getSetting } from './platformSettings';
 
 type Tx = Prisma.TransactionClient;
 
+// Changeable from the dashboard's Platform Settings (falls back to
+// ARTISAN_REQUEST_FEE_NGN, then 500). Each request snapshots it in
+// platformFeeArtisan, so a change never affects a request already made.
 export function artisanRequestFeeNgn(): number {
-  const parsed = parseFloat(process.env.ARTISAN_REQUEST_FEE_NGN ?? '500');
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 500;
+  return getSetting('artisanRequestFeeNgn');
 }
 
 export function availableBalance(wallet: { balance: Prisma.Decimal | number; lockedAmount: Prisma.Decimal | number }): number {
@@ -66,7 +70,7 @@ async function findPendingHold(tx: Tx, walletId: string, serviceRequestId: strin
 }
 
 /** Releases the escrow and deducts it from balance, in one step. */
-export async function captureHeldFee(tx: Tx, walletId: string, serviceRequestId: string, fee: number): Promise<void> {
+export async function captureHeldFee(tx: Tx, walletId: string, serviceRequestId: string, fee: number, metadata?: Prisma.InputJsonObject): Promise<void> {
   const wallet = await tx.wallet.findUniqueOrThrow({ where: { id: walletId } });
   await tx.wallet.update({
     where: { id: walletId },
@@ -80,16 +84,20 @@ export async function captureHeldFee(tx: Tx, walletId: string, serviceRequestId:
         status: 'SUCCESS',
         balanceBefore: wallet.balance,
         balanceAfter: Number(wallet.balance) - fee,
+        ...(metadata ? { metadata } : {}),
       },
     });
   }
 }
 
 /** Gives a hold back without charging anything. */
-export async function releaseHeldFee(tx: Tx, walletId: string, serviceRequestId: string, fee: number): Promise<void> {
+export async function releaseHeldFee(tx: Tx, walletId: string, serviceRequestId: string, fee: number, metadata?: Prisma.InputJsonObject): Promise<void> {
   await tx.wallet.update({ where: { id: walletId }, data: { lockedAmount: { decrement: fee } } });
   const pending = await findPendingHold(tx, walletId, serviceRequestId);
   if (pending) {
-    await tx.walletTransaction.update({ where: { id: pending.id }, data: { status: 'RELEASED' } });
+    await tx.walletTransaction.update({
+      where: { id: pending.id },
+      data: { status: 'RELEASED', ...(metadata ? { metadata } : {}) },
+    });
   }
 }

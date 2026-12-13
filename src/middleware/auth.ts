@@ -2,6 +2,7 @@
 // Fastify preHandler hooks for JWT verification and role-based access control.
 
 import { FastifyRequest, FastifyReply } from 'fastify';
+import { isSuspended, SUSPENDED_MESSAGE } from '../services/suspension';
 
 // Extend FastifyRequest to include the decoded JWT payload
 declare module 'fastify' {
@@ -32,6 +33,16 @@ export async function verifyJwt(request: FastifyRequest, reply: FastifyReply) {
 export const requireRole = (...roles: string[]) =>
   async (request: FastifyRequest, reply: FastifyReply) => {
     await verifyJwt(request, reply);
+    if (reply.sent) return;
+    // A suspended user/artisan is refused at once, even with a valid token.
+    // The app logs out on this code.
+    const role = request.authUser?.role;
+    if ((role === 'user' || role === 'artisan') && isSuspended(request.authUser.id)) {
+      return reply.status(401).send({
+        success: false,
+        error: { code: 'ACCOUNT_SUSPENDED', message: SUSPENDED_MESSAGE },
+      });
+    }
     if (!roles.includes(request.authUser?.role)) {
       reply.status(403).send({
         success: false,

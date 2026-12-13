@@ -7,6 +7,7 @@ import { signTokens, sanitiseUser } from "../services/authService";
 import { sendOtpEmail, sendPasswordChangedEmail } from "../utils/email";
 import { createOtp, verifyOtp } from "../utils/otp";
 import { verifyJwt } from "../middleware/auth";
+import { SUSPENDED_MESSAGE } from "../services/suspension";
 
 // ── Schemas ───────────────────────────────────────────────────────────
 const registerSchema = z.object({
@@ -193,13 +194,17 @@ const authUserRoutes: FastifyPluginAsync = async (app) => {
     const { email, password } = parsed.data;
 
     const user = await prisma.user.findFirst({
-      where: { email, isActive: true, deletedAt: null },
+      where: { email, deletedAt: null },
     });
 
     if (!user || !(await verifyPassword(password, user.passwordHash))) {
       return reply
         .status(401)
         .send(fail("INVALID_CREDENTIALS", "Incorrect email or password."));
+    }
+
+    if (!user.isActive) {
+      return reply.status(403).send(fail("ACCOUNT_SUSPENDED", SUSPENDED_MESSAGE));
     }
 
     if (!user.emailVerifiedAt) {

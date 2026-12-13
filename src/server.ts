@@ -9,6 +9,8 @@ import multipart from '@fastify/multipart';
 import { PrismaClient } from '@prisma/client';
 import pino from 'pino';
 import { ensureProfileImageBucket, ensureVerificationDocumentsBucket, ensureChatImagesBucket } from './services/supabaseStorage';
+import { startPlatformSettingsRefresh } from './services/platformSettings';
+import { startSuspensionRefresh } from './services/suspension';
 
 // ── Logger ────────────────────────────────────────────────────────────
 const logger = pino({
@@ -113,6 +115,8 @@ async function start() {
     await ensureProfileImageBucket();
     await ensureVerificationDocumentsBucket();
     await ensureChatImagesBucket();
+    startPlatformSettingsRefresh((e) => logger.error(e, 'platform settings load failed'));
+    startSuspensionRefresh((e) => logger.error(e, 'suspension list load failed'));
     await app.listen({ port: PORT, host: '0.0.0.0' });
   } catch (err) {
     logger.error(err);

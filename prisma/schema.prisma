@@ -143,6 +143,10 @@ model User {
   cancellationStrikes Int       @default(0)
   fcmToken            String?
   isActive            Boolean   @default(true)
+  // Suspension by a super admin (isActive=false). Login, token refresh,
+  // every authenticated call and (for artisans) matching are refused.
+  suspendedAt         DateTime?
+  suspensionReason    String?
   deletedAt           DateTime?
   createdAt           DateTime  @default(now())
   updatedAt           DateTime  @updatedAt
@@ -185,6 +189,10 @@ model Artisan {
   cancellationStrikes Int                       @default(0)
   isAvailable         Boolean                   @default(false)
   isActive            Boolean                   @default(true)
+  // Suspension by a super admin (isActive=false). Login, token refresh,
+  // every authenticated call and (for artisans) matching are refused.
+  suspendedAt         DateTime?
+  suspensionReason    String?
   fcmToken            String?
   deletedAt           DateTime?
   createdAt           DateTime                  @default(now())
@@ -380,6 +388,7 @@ model ServiceRequest {
   rating             Rating?
   cancellationLogs   CancellationLog[]
   walletTransactions WalletTransaction[] @relation("RequestTransactions")
+  feeSettlements     FeeSettlement[]
 
   @@map("service_requests")
 }
@@ -602,4 +611,36 @@ model OtpCode {
 
   @@index([email, purpose])
   @@map("otp_codes")
+}
+
+// A super admin settling a fee hold left HELD after a cancellation or a
+// disputed completion: RELEASE gives it back, CAPTURE charges it. One row per
+// action, with the admin's note, shown on the request in the dashboard.
+model FeeSettlement {
+  id               String   @id @default(uuid())
+  serviceRequestId String
+  party            String   // 'USER' | 'ARTISAN' (whose fee)
+  action           String   // 'RELEASE' | 'CAPTURE'
+  amount           Decimal  @db.Decimal(10, 2)
+  note             String
+  adminId          String
+  adminName        String
+  createdAt        DateTime @default(now())
+
+  serviceRequest ServiceRequest @relation(fields: [serviceRequestId], references: [id])
+
+  @@index([serviceRequestId])
+  @@map("fee_settlements")
+}
+
+// Values a super admin can change from the dashboard without a redeploy
+// (see services/platformSettings.ts). A missing key falls back to its env
+// var / default.
+model PlatformSetting {
+  key         String   @id
+  value       Json
+  updatedById String?
+  updatedAt   DateTime @updatedAt
+
+  @@map("platform_settings")
 }

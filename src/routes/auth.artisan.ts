@@ -15,6 +15,7 @@ import { signTokens, sanitiseUser } from '../services/authService';
 import { sendOtpEmail, sendPasswordChangedEmail } from '../utils/email';
 import { createOtp, verifyOtp } from '../utils/otp';
 import { verifyJwt } from '../middleware/auth';
+import { SUSPENDED_MESSAGE } from '../services/suspension';
 
 const registerSchema = z.object({
   firstName:        z.string().min(1).max(50),
@@ -175,9 +176,13 @@ const authArtisanRoutes: FastifyPluginAsync = async (app) => {
     if (!parsed.success) return reply.status(400).send(fail('VALIDATION_ERROR', 'Invalid input.'));
 
     const { email, password } = parsed.data;
-    const artisan = await prisma.artisan.findFirst({ where: { email, isActive: true, deletedAt: null } });
+    const artisan = await prisma.artisan.findFirst({ where: { email, deletedAt: null } });
     if (!artisan || !(await verifyPassword(password, artisan.passwordHash))) {
       return reply.status(401).send(fail('INVALID_CREDENTIALS', 'Incorrect email or password.'));
+    }
+
+    if (!artisan.isActive) {
+      return reply.status(403).send(fail('ACCOUNT_SUSPENDED', SUSPENDED_MESSAGE));
     }
 
     if (!artisan.emailVerifiedAt) {

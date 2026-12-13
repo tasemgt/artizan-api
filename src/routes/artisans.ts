@@ -13,6 +13,7 @@ import { sanitiseUser, publicProfile } from '../services/authService';
 import { requireArtisan, requireAdmin, requireUser } from '../middleware/auth';
 import { uploadProfileImage, uploadVerificationDocument } from '../services/supabaseStorage';
 import { artisanRequestFeeNgn, availableBalance } from '../services/artisanFee';
+import { getSetting } from '../services/platformSettings';
 
 const verificationSchema = z.object({
   status: z.enum(['APPROVED', 'REJECTED']),
@@ -67,7 +68,7 @@ const artisansRoutes: FastifyPluginAsync = async (app) => {
       );
     }
     const { categoryId, latitude, longitude } = parsed.data;
-    const radiusKm = parseFloat(process.env.FAR_ARTISAN_RADIUS_KM ?? '10');
+    const radiusKm = getSetting('farArtisanRadiusKm');
 
     const candidates = await prisma.artisan.findMany({
       where: {
@@ -107,12 +108,15 @@ const artisansRoutes: FastifyPluginAsync = async (app) => {
   // ── GET / — admin: paginated/searchable/filterable artisan list ────
   app.get('/', { preHandler: requireAdmin }, async (req, reply) => {
     const { page, limit, skip } = parsePagination(req.query);
-    const query = req.query as { search?: string; verificationStatus?: string };
+    const query = req.query as { search?: string; verificationStatus?: string; status?: string };
     const search = query.search?.trim();
     const verificationStatus = query.verificationStatus;
 
     const where = {
+      deletedAt: null,
       ...(verificationStatus ? { verificationStatus: verificationStatus as any } : {}),
+      // ?status=active|suspended
+      ...(query.status === 'suspended' ? { isActive: false } : query.status === 'active' ? { isActive: true } : {}),
       ...(search
         ? {
             OR: [

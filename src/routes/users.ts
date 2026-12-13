@@ -29,17 +29,23 @@ const usersRoutes: FastifyPluginAsync = async (app) => {
   // ── GET / — admin: paginated/searchable user list ──────────────────
   app.get('/', { preHandler: requireAdmin }, async (req, reply) => {
     const { page, limit, skip } = parsePagination(req.query);
-    const search = (req.query as { search?: string }).search?.trim();
+    const query = req.query as { search?: string; status?: string };
+    const search = query.search?.trim();
 
-    const where = search
-      ? {
-          OR: [
-            { firstName: { contains: search, mode: 'insensitive' as const } },
-            { lastName:  { contains: search, mode: 'insensitive' as const } },
-            { email:     { contains: search, mode: 'insensitive' as const } },
-          ],
-        }
-      : {};
+    const where = {
+      deletedAt: null,
+      // ?status=active|suspended
+      ...(query.status === 'suspended' ? { isActive: false } : query.status === 'active' ? { isActive: true } : {}),
+      ...(search
+        ? {
+            OR: [
+              { firstName: { contains: search, mode: 'insensitive' as const } },
+              { lastName:  { contains: search, mode: 'insensitive' as const } },
+              { email:     { contains: search, mode: 'insensitive' as const } },
+            ],
+          }
+        : {}),
+    };
 
     const [users, total] = await Promise.all([
       prisma.user.findMany({ where, skip, take: limit, orderBy: { createdAt: 'desc' } }),

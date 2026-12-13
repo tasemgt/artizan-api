@@ -108,6 +108,9 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
 
     const artisan = await prisma.artisan.findUnique({ where: { id: artisanId }, include: { wallet: true } });
     if (!artisan) return reply.status(404).send(fail('NOT_FOUND', 'Artisan not found.'));
+    if (!artisan.isActive) {
+      return reply.status(409).send(fail('ARTISAN_UNAVAILABLE', 'This artisan can\'t take requests right now. Please pick another.'));
+    }
 
     // Nearby search already hides artisans who can't cover their request
     // fee; this catches a stale list (they spent it since the search).
