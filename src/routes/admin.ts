@@ -65,6 +65,7 @@ const listInclude = {
   user: { select: personSelect },
   artisan: { select: personSelect },
   category: { select: { id: true, name: true } },
+  community: { select: { id: true, name: true } },
 } as const;
 
 function serializeRequestRow(sr: any) {
@@ -78,6 +79,7 @@ function serializeRequestRow(sr: any) {
     user: sr.user,
     artisan: sr.artisan,
     category: sr.category,
+    community: sr.community ?? null,
     platformFeeUser: num(sr.platformFeeUser),
     feeStatus: sr.feeStatus,
     platformFeeArtisan: num(sr.platformFeeArtisan),

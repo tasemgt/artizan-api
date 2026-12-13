@@ -13,7 +13,8 @@
     "db:studio": "prisma studio",
     "db:push": "prisma db push",
     "db:seed": "tsx prisma/seed.ts",
-    "db:seed:admin": "tsx prisma/seedAdmin.ts"
+    "db:seed:admin": "tsx prisma/seedAdmin.ts",
+    "db:seed:communities": "tsx prisma/seedCommunities.ts"
   },
   "dependencies": {
     "@fastify/compress": "^9.1.0",

@@ -11,9 +11,9 @@
 // - Fees: the USER's platform fee is held on /arrive and captured on
 //   /confirm; the ARTISAN's request fee is held on /accept and captured on
 //   /confirm too (see services/artisanFee.ts for its full lifecycle).
-// - Community real-matching: requestType can be COMMUNITY with a
-//   communityId, but nothing here validates membership/community rules -
-//   communities themselves are still a separate, not-yet-real concept.
+// - Community requests: a COMMUNITY request names a real, active community
+//   (communityId) or a free-text one ("My community isn't listed"). Artisan
+//   membership of the community isn't checked yet.
 
 import { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
@@ -62,12 +62,14 @@ const ratingSchema = z.object({
 // into its own ArtisanServiceRequest/local shape at the fetch boundary
 // (same mapApiArtisanToDummy-style pattern already used for /artisans/nearby),
 // so this just returns the real row with its relations, nothing bespoke.
-const include = { user: true, category: true } as const;
+const communitySelect = { select: { id: true, name: true, type: true, address: true } } as const;
+const include = { user: true, category: true, community: communitySelect } as const;
 // Richer include for the USER's own GET /mine (real, DB-backed history) —
 // needs the artisan's own details (with their category, for the icon) and
 // the real Rating row, neither of which any other endpoint needs.
 const includeForUserHistory = {
   category: true,
+  community: communitySelect,
   artisan: { include: { category: true } },
   rating: true,
 } as const;
@@ -122,14 +124,22 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
     const category = await prisma.category.findUnique({ where: { id: categoryId } });
     if (!category) return reply.status(400).send(fail('INVALID_CATEGORY', 'Category does not exist.'));
 
+    if (communityId) {
+      const community = await prisma.community.findFirst({ where: { id: communityId, isActive: true } });
+      if (!community) {
+        return reply.status(400).send(fail('INVALID_COMMUNITY', 'That community isn\'t available any more. Please pick another.'));
+      }
+    }
+
     const serviceRequest = await prisma.serviceRequest.create({
       data: {
         userId:    req.authUser.id,
         artisanId,
         categoryId,
-        requestType,
+        // A registered community makes it a COMMUNITY request.
+        requestType:           communityId ? 'COMMUNITY' : requestType,
         communityId:           communityId ?? null,
-        communityNameFreeText: communityNameFreeText ?? null,
+        communityNameFreeText: communityId ? null : communityNameFreeText ?? null,
         requestAddress:        requestAddress ?? null,
         userCoords:            toGeoPoint(latitude, longitude),
         platformFeeUser:    category.platformFeeNgn,
