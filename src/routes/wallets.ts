@@ -104,13 +104,20 @@ const walletsRoutes: FastifyPluginAsync = async (app) => {
       if (!owner?.walletId) return reply.status(404).send(fail('NOT_FOUND', 'Wallet not found.'));
 
       const { page, limit, skip } = parsePagination(req.query);
+      // A top-up only becomes a transaction once the payment succeeds: an
+      // abandoned or failed checkout stays PENDING/FAILED in the DB (the
+      // admin dashboard still shows it) but isn't the owner's money.
+      const where = {
+        walletId: owner.walletId,
+        NOT: { type: 'FUND' as const, status: { not: 'SUCCESS' as const } },
+      };
       const [rows, total] = await Promise.all([
         prisma.walletTransaction.findMany({
-          where:   { walletId: owner.walletId },
+          where,
           orderBy: { createdAt: 'desc' },
           skip, take: limit,
         }),
-        prisma.walletTransaction.count({ where: { walletId: owner.walletId } }),
+        prisma.walletTransaction.count({ where }),
       ]);
 
       const data = rows.map((t) => ({
