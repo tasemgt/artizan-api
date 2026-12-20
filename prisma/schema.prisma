@@ -391,6 +391,7 @@ model ServiceRequest {
   cancellationLogs   CancellationLog[]
   walletTransactions WalletTransaction[] @relation("RequestTransactions")
   feeSettlements     FeeSettlement[]
+  statusChanges      RequestStatusChange[]
 
   @@map("service_requests")
 }
@@ -633,6 +634,24 @@ model FeeSettlement {
 
   @@index([serviceRequestId])
   @@map("fee_settlements")
+}
+
+// A super admin setting a request's status by hand from the dashboard
+// (PATCH /admin/service-requests/:id/status), with their required note.
+model RequestStatusChange {
+  id               String        @id @default(uuid())
+  serviceRequestId String
+  fromStatus       RequestStatus
+  toStatus         RequestStatus
+  note             String
+  adminId          String
+  adminName        String
+  createdAt        DateTime      @default(now())
+
+  serviceRequest ServiceRequest @relation(fields: [serviceRequestId], references: [id])
+
+  @@index([serviceRequestId])
+  @@map("request_status_changes")
 }
 
 // Values a super admin can change from the dashboard without a redeploy

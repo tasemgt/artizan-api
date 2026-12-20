@@ -7,6 +7,7 @@
 // - GET  /service-requests            list (search, status group, held fees)
 // - GET  /service-requests/:id        full detail incl. fees, settlements, chat
 // - POST /service-requests/:id/settle-fee   release/charge/refund either fee, any request status
+// - PATCH /service-requests/:id/status      set the request's status by hand (logged, with a note)
 // - GET  /wallets, /wallets/summary, /transactions
 // - GET  /users/:id, /artisans/:id    one person: wallet, requests, stats
 // - PATCH /users/:id/suspension, /artisans/:id/suspension
@@ -16,7 +17,8 @@ import { FastifyPluginAsync, FastifyRequest } from 'fastify';
 import { Prisma, RequestStatus, FeeStatus } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../server';
-import { ok, fail, parsePagination, paginationMeta } from '../utils/helpers';
+import { ok, fail, parsePagination, paginationMeta, generateAccessCode } from '../utils/helpers';
+import { isArtisanBusy } from '../services/artisanBusy';
 import { sanitiseUser } from '../services/authService';
 import { requireAdmin } from '../middleware/auth';
 import { captureHeldFee, releaseHeldFee } from '../services/artisanFee';
@@ -154,6 +156,28 @@ const suspensionSchema = z.object({
   message: 'Give a reason (at least 3 characters).', path: ['reason'],
 });
 
+// Statuses an admin can set by hand. USER_COMPLETED is never used by the
+// request flow, so it isn't offered.
+const ADMIN_SETTABLE_STATUSES: RequestStatus[] = [
+  'PENDING', 'ARTISAN_ACCEPTED', 'ARTISAN_ARRIVED', 'ARTISAN_COMPLETED', 'COMPLETED',
+  'USER_CANCELLED', 'ARTISAN_CANCELLED', 'ARTISAN_REJECTED', 'EXPIRED',
+];
+const STAGE: Partial<Record<RequestStatus, number>> = {
+  PENDING: 0, ARTISAN_ACCEPTED: 1, ARTISAN_ARRIVED: 2, ARTISAN_COMPLETED: 3, COMPLETED: 4,
+};
+const STATUS_LABEL: Record<RequestStatus, string> = {
+  PENDING: 'Waiting for the artisan', ARTISAN_ACCEPTED: 'Accepted, artisan on the way',
+  ARTISAN_ARRIVED: 'Artisan arrived, work in progress', ARTISAN_COMPLETED: 'Artisan finished, awaiting confirmation',
+  USER_COMPLETED: 'Confirmed by user', COMPLETED: 'Completed',
+  USER_CANCELLED: 'Cancelled (user side)', ARTISAN_CANCELLED: 'Cancelled (artisan side)',
+  ARTISAN_REJECTED: 'Declined', EXPIRED: 'Expired',
+};
+
+const statusSchema = z.object({
+  status: z.enum(ADMIN_SETTABLE_STATUSES as [RequestStatus, ...RequestStatus[]]),
+  note:   z.string().trim().min(3, 'Add a short note (at least 3 characters).').max(500),
+});
+
 const ACTION_PAST: Record<FeeAction, string> = {
   RELEASE: 'released', CAPTURE: 'charged', REFUND: 'refunded', CHARGE: 'charged',
 };
@@ -247,6 +271,7 @@ const adminRoutes: FastifyPluginAsync = async (app) => {
         ...listInclude,
         rating: true,
         feeSettlements: { orderBy: { createdAt: 'asc' } },
+        statusChanges: { orderBy: { createdAt: 'asc' } },
         walletTransactions: { orderBy: { createdAt: 'asc' }, include: { wallet: { include: { userOwner: ownerSelect, artisanOwner: ownerSelect } } } },
         conversation: { include: { messages: { orderBy: { createdAt: 'asc' }, take: 500 } } },
       },
@@ -275,6 +300,8 @@ const adminRoutes: FastifyPluginAsync = async (app) => {
       },
       rating: sr.rating ? { score: sr.rating.score, comment: sr.rating.comment, createdAt: sr.rating.createdAt } : null,
       settlements: sr.feeSettlements.map((s) => ({ ...s, amount: Number(s.amount) })),
+      statusChanges: sr.statusChanges,
+      settableStatuses: ADMIN_SETTABLE_STATUSES.filter((st) => st !== sr.status),
       transactions: sr.walletTransactions.map(serializeTx),
       conversation: sr.conversation ? {
         id: sr.conversation.id,
@@ -386,6 +413,88 @@ const adminRoutes: FastifyPluginAsync = async (app) => {
           },
         });
         return { id: sr.id, party, action, feeStatus: newStatus };
+      });
+      return reply.send(ok(result));
+    } catch (e) {
+      if (e instanceof RouteError) return reply.status(e.statusCode).send(fail(e.code, e.message));
+      throw e;
+    }
+  });
+
+  // ── PATCH /service-requests/:id/status — admin sets the status ──────
+  // For dispute resolution and fixing stuck requests. Timestamps follow the
+  // new stage: moving forward stamps a missing acceptedAt/arrivedAt/
+  // completedAt, moving back to an active stage clears the later ones; a
+  // cancelled/declined/expired status keeps them as history. Money is NOT
+  // moved: fees stay as they are and are settled separately (settle-fee).
+  // Both people get a notification; the change is logged with the note.
+  app.patch<{ Params: { id: string } }>('/service-requests/:id/status', { preHandler: requireAdmin }, async (req, reply) => {
+    const parsed = statusSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send(fail('VALIDATION_ERROR', parsed.error.issues[0]?.message ?? 'Invalid input.', parsed.error.flatten().fieldErrors));
+    }
+    const { status: to, note } = parsed.data;
+    const name = await adminName(req);
+
+    try {
+      const result = await prisma.$transaction(async (tx) => {
+        const sr = await tx.serviceRequest.findUnique({ where: { id: req.params.id }, include: { category: true } });
+        if (!sr || sr.deletedAt) throw new RouteError(404, 'NOT_FOUND', 'Request not found.');
+        const from = sr.status;
+        if (from === to) throw new RouteError(409, 'SAME_STATUS', 'The request already has that status.');
+        if (to === 'ARTISAN_ACCEPTED' || to === 'ARTISAN_ARRIVED') {
+          if (!sr.artisanId) throw new RouteError(409, 'NO_ARTISAN', 'This request has no artisan.');
+          if (await isArtisanBusy(sr.artisanId, sr.id)) {
+            throw new RouteError(409, 'ARTISAN_BUSY', 'The artisan is on another job right now. Finish or change that request first.');
+          }
+        }
+
+        const now = new Date();
+        const stage = STAGE[to];
+        const data: Prisma.ServiceRequestUpdateInput = { status: to };
+        if (stage !== undefined) {
+          // Active or completed: stamp what's missing, clear what's beyond.
+          if (stage >= 1 && !sr.acceptedAt) data.acceptedAt = now;
+          if (stage >= 2 && !sr.arrivedAt) data.arrivedAt = now;
+          if (stage === 4) data.completedAt = sr.completedAt ?? now;
+          if (stage < 1) data.acceptedAt = null;
+          if (stage < 2) data.arrivedAt = null;
+          if (stage < 4) data.completedAt = null;
+          data.cancelledBy = null;
+          data.cancellationReason = null;
+          if (to === 'ARTISAN_ARRIVED' && sr.requestType === 'COMMUNITY' && !sr.accessCode) {
+            const hours = parseInt(process.env.ACCESS_CODE_EXPIRY_HOURS ?? '4', 10);
+            data.accessCode = generateAccessCode();
+            data.accessCodeExpiresAt = new Date(now.getTime() + hours * 60 * 60 * 1000);
+          }
+        } else {
+          // Cancelled / declined / expired, by Artizan support.
+          data.cancelledBy = 'ADMIN';
+          data.cancellationReason = note;
+        }
+
+        // Conditional on the status we read, so two admins can't clash.
+        const claimed = await tx.serviceRequest.updateMany({ where: { id: sr.id, status: from }, data: { status: to } });
+        if (claimed.count === 0) throw new RouteError(409, 'STATUS_CHANGED', 'The request changed while you were looking at it. Reload and try again.');
+        await tx.serviceRequest.update({ where: { id: sr.id }, data });
+
+        await tx.requestStatusChange.create({
+          data: { serviceRequestId: sr.id, fromStatus: from, toStatus: to, note, adminId: req.authUser.id, adminName: name },
+        });
+
+        const title = `${sr.category.name} request updated`;
+        const body = `Artizan support changed this request to "${STATUS_LABEL[to]}". Note: ${note}`;
+        const recipients: { id: string; type: 'USER' | 'ARTISAN' }[] = [
+          { id: sr.userId, type: 'USER' },
+          ...(sr.artisanId ? [{ id: sr.artisanId, type: 'ARTISAN' as const }] : []),
+        ];
+        await tx.notification.createMany({
+          data: recipients.map((r) => ({
+            recipientId: r.id, recipientType: r.type, title, body,
+            data: { type: 'REQUEST_STATUS_CHANGED', serviceRequestId: sr.id, status: to },
+          })),
+        });
+        return { id: sr.id, fromStatus: from, status: to };
       });
       return reply.send(ok(result));
     } catch (e) {
