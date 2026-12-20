@@ -14,6 +14,7 @@ import { requireArtisan, requireAdmin, requireUser } from '../middleware/auth';
 import { uploadProfileImage, uploadVerificationDocument } from '../services/supabaseStorage';
 import { artisanRequestFeeNgn, availableBalance } from '../services/artisanFee';
 import { getSetting } from '../services/platformSettings';
+import { busyArtisanIds } from '../services/artisanBusy';
 
 const verificationSchema = z.object({
   status: z.enum(['APPROVED', 'REJECTED']),
@@ -85,6 +86,11 @@ const artisansRoutes: FastifyPluginAsync = async (app) => {
     // don't offer them to users at all (see services/artisanFee.ts).
     const fee = artisanRequestFeeNgn();
 
+    // Busy artisans (on another job) are still returned so the user sees
+    // them on the map, flagged isBusy; the app won't pair with them and
+    // POST /service-requests refuses them.
+    const busy = await busyArtisanIds(candidates.map((c) => c.id));
+
     const nearby = candidates
       .filter(({ wallet }) => availableBalance(wallet) >= fee)
       // Never send another person's wallet to the client.
@@ -100,7 +106,11 @@ const artisansRoutes: FastifyPluginAsync = async (app) => {
       .map(({ artisan, distanceKm }) => ({
         ...publicProfile(artisan),
         distanceKm: Math.round(distanceKm * 10) / 10,
-      }));
+        isBusy: busy.has(artisan.id),
+      }))
+      // Free artisans first (nearest first within each group), so the
+      // "Proceed" button's pick of the first one lands on a free artisan.
+      .sort((a, b) => Number(a.isBusy) - Number(b.isBusy));
 
     return reply.send(ok(nearby));
   });
@@ -168,7 +178,11 @@ const artisansRoutes: FastifyPluginAsync = async (app) => {
 
     const updated = await prisma.artisan.update({
       where: { id: req.params.id },
-      data:  { verificationStatus: parsed.data.status },
+      data:  {
+        verificationStatus: parsed.data.status,
+        // Only approved artisans can be online (see /me/availability).
+        ...(parsed.data.status !== 'APPROVED' ? { isAvailable: false } : {}),
+      },
       include: { category: true },
     });
     return reply.send(ok(sanitiseUser(updated)));
@@ -227,6 +241,19 @@ const artisansRoutes: FastifyPluginAsync = async (app) => {
 
     if (isAvailable && (latitude === undefined || longitude === undefined)) {
       return reply.status(400).send(fail('VALIDATION_ERROR', 'latitude and longitude are required to go available.'));
+    }
+
+    // Clients can only find approved artisans, so only they can go online.
+    if (isAvailable) {
+      const me = await prisma.artisan.findUnique({ where: { id: req.authUser.id }, select: { verificationStatus: true } });
+      if (me?.verificationStatus !== 'APPROVED') {
+        return reply.status(403).send(fail(
+          'NOT_APPROVED',
+          me?.verificationStatus === 'REJECTED'
+            ? 'Your account wasn\'t approved, so you can\'t go online. Please contact support.'
+            : 'Your account is still being reviewed. You can go online once it\'s approved.',
+        ));
+      }
     }
 
     const artisan = await prisma.artisan.update({

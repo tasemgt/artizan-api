@@ -21,6 +21,7 @@ import { prisma } from '../server';
 import { ok, fail, generateAccessCode } from '../utils/helpers';
 import { publicProfile } from '../services/authService';
 import { linkConversationToRequest } from './conversations';
+import { isArtisanBusy, ARTISAN_BUSY_MESSAGE } from '../services/artisanBusy';
 import { requireUser, requireArtisan, requireRole } from '../middleware/auth';
 import {
   artisanRequestFeeNgn, availableBalance, holdFee, captureHeldFee, releaseHeldFee,
@@ -112,6 +113,10 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
     if (!artisan) return reply.status(404).send(fail('NOT_FOUND', 'Artisan not found.'));
     if (!artisan.isActive) {
       return reply.status(409).send(fail('ARTISAN_UNAVAILABLE', 'This artisan can\'t take requests right now. Please pick another.'));
+    }
+
+    if (await isArtisanBusy(artisan.id)) {
+      return reply.status(409).send(fail('ARTISAN_BUSY', ARTISAN_BUSY_MESSAGE));
     }
 
     // Nearby search already hides artisans who can't cover their request
@@ -212,6 +217,12 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
     if (sr.artisanId !== req.authUser.id) return reply.status(403).send(fail('FORBIDDEN', 'Not your request.'));
     if (sr.status !== 'PENDING') {
       return reply.status(409).send(fail('INVALID_STATUS', `Cannot accept a request in status ${sr.status}.`));
+    }
+    // One job at a time: requests sent before they took the current job can
+    // only be accepted once it's done.
+    if (await isArtisanBusy(req.authUser.id, sr.id)) {
+      return reply.status(409).send(fail('ARTISAN_BUSY',
+        'Finish your current job before accepting another request.'));
     }
 
     const fee = sr.platformFeeArtisan != null ? Number(sr.platformFeeArtisan) : artisanRequestFeeNgn();
