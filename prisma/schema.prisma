@@ -46,6 +46,8 @@ enum FeeStatus {
   // A hold that was given back without being captured (e.g. the artisan's
   // request fee when the USER cancels after the artisan accepted).
   RELEASED
+  // Charged, then credited back by an admin (dispute resolution).
+  REFUNDED
 }
 
 enum WalletOwnerType {

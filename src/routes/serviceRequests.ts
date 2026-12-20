@@ -241,7 +241,8 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
         if (claimed.count === 0) throw new RouteError(409, 'INVALID_STATUS', 'This request is no longer pending.');
 
         let feeFields: { artisanFeeStatus?: 'HELD'; artisanFeeHeldAt?: Date } = {};
-        if (fee > 0) {
+        // Only from PENDING: an admin may already have settled this fee.
+        if (fee > 0 && sr.artisanFeeStatus === 'PENDING') {
           const artisan = await tx.artisan.findUniqueOrThrow({ where: { id: req.authUser.id }, include: { wallet: true } });
           const held = await holdFee(tx, artisan.walletId, sr.id, fee);
           if (!held) {
@@ -308,7 +309,8 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
       // Known gap: no retry/notification path if that also fails — see
       // CLAUDE.md.
       let feeFields: { feeHeldAt?: Date; feeStatus?: 'HELD' } = {};
-      if (fee != null) {
+      // Only from PENDING: an admin may already have settled this fee.
+      if (fee != null && sr.feeStatus === 'PENDING') {
         const user = await tx.user.findUnique({ where: { id: sr.userId } });
         const wallet = user ? await tx.wallet.findUnique({ where: { id: user.walletId } }) : null;
         if (wallet && await holdFee(tx, wallet.id, sr.id, Number(fee))) {
@@ -385,7 +387,8 @@ const serviceRequestsRoutes: FastifyPluginAsync = async (app) => {
           // Happy path — release the escrow and spend it in one step.
           await captureHeldFee(tx, realWallet.id, sr.id, Number(fee));
           feeFields = { feeDeductedAt: new Date(), feeStatus: 'DEDUCTED' };
-        } else if (realWallet) {
+        } else if (realWallet && sr.feeStatus === 'PENDING') {
+          // (Any other status means an admin already settled it: leave it.)
           // No hold was ever placed (insufficient funds at arrival time) —
           // attempt a direct capture now instead of silently giving up.
           const available = Number(realWallet.balance) - Number(realWallet.lockedAmount);

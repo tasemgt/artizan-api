@@ -6,14 +6,14 @@
 // - GET  /analytics/overview          dashboard tiles + recent requests
 // - GET  /service-requests            list (search, status group, held fees)
 // - GET  /service-requests/:id        full detail incl. fees, settlements, chat
-// - POST /service-requests/:id/settle-fee   release or capture a stuck hold
+// - POST /service-requests/:id/settle-fee   release/charge/refund either fee, any request status
 // - GET  /wallets, /wallets/summary, /transactions
 // - GET  /users/:id, /artisans/:id    one person: wallet, requests, stats
 // - PATCH /users/:id/suspension, /artisans/:id/suspension
 // - GET/PATCH /settings               platform settings (fee, search radius)
 
 import { FastifyPluginAsync, FastifyRequest } from 'fastify';
-import { Prisma, RequestStatus } from '@prisma/client';
+import { Prisma, RequestStatus, FeeStatus } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../server';
 import { ok, fail, parsePagination, paginationMeta } from '../utils/helpers';
@@ -124,9 +124,26 @@ async function adminName(req: FastifyRequest): Promise<string> {
   return admin?.name || admin?.email || 'Admin';
 }
 
+// What an admin can do to one fee, by its current status, whatever stage
+// the request is at (dispute resolution):
+//   HELD      → RELEASE (give the hold back) or CAPTURE (charge the hold)
+//   DEDUCTED  → REFUND (credit the charged amount back to the wallet)
+//   otherwise → CHARGE (take it straight from the available balance)
+// The request lifecycle never touches a fee once it has left PENDING/HELD,
+// so an admin decision isn't undone by a later arrive/accept/confirm.
+type FeeAction = 'RELEASE' | 'CAPTURE' | 'REFUND' | 'CHARGE';
+const CHARGEABLE_FEE_STATUSES: FeeStatus[] = ['PENDING', 'FAILED', 'RELEASED', 'REFUNDED', 'WAIVED'];
+
+function feeActionsFor(status: FeeStatus, amount: number | null, hasOwner: boolean): FeeAction[] {
+  if (amount == null || amount <= 0 || !hasOwner) return [];
+  if (status === 'HELD') return ['RELEASE', 'CAPTURE'];
+  if (status === 'DEDUCTED') return ['REFUND'];
+  return ['CHARGE'];
+}
+
 const settleSchema = z.object({
   party:  z.enum(['USER', 'ARTISAN']),
-  action: z.enum(['RELEASE', 'CAPTURE']),
+  action: z.enum(['RELEASE', 'CAPTURE', 'REFUND', 'CHARGE']),
   note:   z.string().trim().min(3, 'Add a short note (at least 3 characters).').max(500),
 });
 
@@ -136,6 +153,10 @@ const suspensionSchema = z.object({
 }).refine((v) => !v.suspended || (v.reason && v.reason.length >= 3), {
   message: 'Give a reason (at least 3 characters).', path: ['reason'],
 });
+
+const ACTION_PAST: Record<FeeAction, string> = {
+  RELEASE: 'released', CAPTURE: 'charged', REFUND: 'refunded', CHARGE: 'charged',
+};
 
 class RouteError extends Error {
   constructor(public statusCode: number, public code: string, message: string) { super(message); }
@@ -246,7 +267,12 @@ const adminRoutes: FastifyPluginAsync = async (app) => {
       feeDeductedAt: sr.feeDeductedAt,
       artisanFeeHeldAt: sr.artisanFeeHeldAt,
       artisanFeeDeductedAt: sr.artisanFeeDeductedAt,
+      // Kept for older dashboards: true where the old "ended with a held fee" rule applied.
       canSettle: SETTLEABLE_STATUSES.includes(sr.status),
+      feeActions: {
+        USER: feeActionsFor(sr.feeStatus, num(sr.platformFeeUser), true),
+        ARTISAN: feeActionsFor(sr.artisanFeeStatus, num(sr.platformFeeArtisan), !!sr.artisanId),
+      },
       rating: sr.rating ? { score: sr.rating.score, comment: sr.rating.comment, createdAt: sr.rating.createdAt } : null,
       settlements: sr.feeSettlements.map((s) => ({ ...s, amount: Number(s.amount) })),
       transactions: sr.walletTransactions.map(serializeTx),
@@ -263,11 +289,10 @@ const adminRoutes: FastifyPluginAsync = async (app) => {
     }));
   });
 
-  // ── POST /service-requests/:id/settle-fee — release or capture a hold ─
-  // Only for a fee still HELD on a request that has ended without completing
-  // (cancelled/rejected/expired). RELEASE gives the money back; CAPTURE
-  // charges it. Recorded as a FeeSettlement with the admin's note, on the
-  // wallet transaction's metadata, and as a notification to the owner.
+  // ── POST /service-requests/:id/settle-fee — admin fee decision ───────
+  // Works on the USER's or the ARTISAN's fee at any request status (see
+  // feeActionsFor). Recorded as a FeeSettlement with the admin's note, on
+  // the wallet transaction's metadata, and as a notification to the owner.
   app.post<{ Params: { id: string } }>('/service-requests/:id/settle-fee', { preHandler: requireAdmin }, async (req, reply) => {
     const parsed = settleSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -280,51 +305,87 @@ const adminRoutes: FastifyPluginAsync = async (app) => {
       const result = await prisma.$transaction(async (tx) => {
         const sr = await tx.serviceRequest.findUnique({ where: { id: req.params.id }, include: { category: true } });
         if (!sr) throw new RouteError(404, 'NOT_FOUND', 'Request not found.');
-        if (!SETTLEABLE_STATUSES.includes(sr.status)) {
-          throw new RouteError(409, 'INVALID_STATUS', 'Only fees on a cancelled, rejected or expired request can be settled here.');
-        }
         const isUser = party === 'USER';
         const statusField = isUser ? 'feeStatus' : 'artisanFeeStatus';
+        const deductedField = isUser ? 'feeDeductedAt' : 'artisanFeeDeductedAt';
+        const current = isUser ? sr.feeStatus : sr.artisanFeeStatus;
         const amount = num(isUser ? sr.platformFeeUser : sr.platformFeeArtisan);
         const ownerId = isUser ? sr.userId : sr.artisanId;
-        if (amount == null || !ownerId) throw new RouteError(409, 'NO_FEE', 'This request has no such fee.');
+        if (amount == null || amount <= 0 || !ownerId) throw new RouteError(409, 'NO_FEE', 'This request has no such fee.');
+        if (!feeActionsFor(current, amount, true).includes(action)) {
+          throw new RouteError(409, 'INVALID_FEE_ACTION', `This fee is ${current.toLowerCase()}; it can't be ${ACTION_PAST[action]} now. Reload to see its current state.`);
+        }
 
+        // Claim the fee in its current state, so two admins (or an admin and
+        // the request lifecycle) can't act on it at the same time.
         const now = new Date();
-        const deductedField = isUser ? 'feeDeductedAt' : 'artisanFeeDeductedAt';
-        // Claim it: only one settle can move this fee off HELD.
+        const newStatus: FeeStatus = action === 'RELEASE' ? 'RELEASED' : action === 'REFUND' ? 'REFUNDED' : 'DEDUCTED';
         const claimed = await tx.serviceRequest.updateMany({
-          where: { id: sr.id, [statusField]: 'HELD' },
-          data: {
-            [statusField]: action === 'CAPTURE' ? 'DEDUCTED' : 'RELEASED',
-            ...(action === 'CAPTURE' ? { [deductedField]: now } : {}),
+          where: {
+            id: sr.id,
+            [statusField]: action === 'CHARGE' ? { in: CHARGEABLE_FEE_STATUSES } : action === 'REFUND' ? 'DEDUCTED' : 'HELD',
           },
+          data: { [statusField]: newStatus, ...(newStatus === 'DEDUCTED' ? { [deductedField]: now } : {}) },
         });
-        if (claimed.count === 0) throw new RouteError(409, 'NOT_HELD', 'This fee is not held any more — it may already have been settled.');
+        if (claimed.count === 0) throw new RouteError(409, 'FEE_CHANGED', 'This fee changed while you were looking at it. Reload and try again.');
 
         const owner = isUser
           ? await tx.user.findUniqueOrThrow({ where: { id: ownerId }, select: { walletId: true } })
           : await tx.artisan.findUniqueOrThrow({ where: { id: ownerId }, select: { walletId: true } });
+        const walletId = owner.walletId;
         const metadata = { settledBy: name, adminId: req.authUser.id, note, settledAt: now.toISOString(), action };
-        if (action === 'CAPTURE') await captureHeldFee(tx, owner.walletId, sr.id, amount, metadata);
-        else await releaseHeldFee(tx, owner.walletId, sr.id, amount, metadata);
+
+        if (action === 'CAPTURE') await captureHeldFee(tx, walletId, sr.id, amount, metadata);
+        else if (action === 'RELEASE') await releaseHeldFee(tx, walletId, sr.id, amount, metadata);
+        else if (action === 'REFUND') {
+          const wallet = await tx.wallet.update({ where: { id: walletId }, data: { balance: { increment: amount } } });
+          await tx.walletTransaction.create({
+            data: {
+              walletId, type: 'REFUND', amount, status: 'SUCCESS', serviceRequestId: sr.id, metadata,
+              balanceBefore: Number(wallet.balance) - amount, balanceAfter: wallet.balance,
+            },
+          });
+        } else {
+          // CHARGE: only from money that's actually available (not held).
+          const charged = await tx.$executeRaw`
+            UPDATE "wallets" SET "balance" = "balance" - ${amount}::numeric, "updatedAt" = now()
+             WHERE "id" = ${walletId} AND "balance" - "lockedAmount" >= ${amount}::numeric`;
+          if (charged === 0) {
+            const w = await tx.wallet.findUniqueOrThrow({ where: { id: walletId } });
+            const available = Number(w.balance) - Number(w.lockedAmount);
+            throw new RouteError(409, 'INSUFFICIENT_FUNDS',
+              `Their wallet only has ₦${available.toLocaleString('en-NG')} available, less than the ₦${amount.toLocaleString('en-NG')} fee.`);
+          }
+          const wallet = await tx.wallet.findUniqueOrThrow({ where: { id: walletId } });
+          await tx.walletTransaction.create({
+            data: {
+              walletId, type: 'PLATFORM_FEE', amount, status: 'SUCCESS', serviceRequestId: sr.id, metadata,
+              balanceBefore: Number(wallet.balance) + amount, balanceAfter: wallet.balance,
+            },
+          });
+        }
 
         await tx.feeSettlement.create({
           data: { serviceRequestId: sr.id, party, action, amount, note, adminId: req.authUser.id, adminName: name },
         });
 
         const naira = `₦${amount.toLocaleString('en-NG')}`;
+        const cat = sr.category.name;
+        const message: Record<FeeAction, { title: string; body: string }> = {
+          RELEASE: { title: `${naira} returned to your wallet`, body: `The ${naira} held for your ${cat} request has been released back to your wallet.` },
+          CAPTURE: { title: `${naira} fee charged`, body: `After review, the ${naira} held for your ${cat} request has been charged.` },
+          REFUND:  { title: `${naira} refunded`, body: `After review, the ${naira} fee charged for your ${cat} request has been refunded to your wallet.` },
+          CHARGE:  { title: `${naira} fee charged`, body: `After review, a ${naira} fee for your ${cat} request has been charged to your wallet.` },
+        };
         await tx.notification.create({
           data: {
             recipientId: ownerId,
             recipientType: party,
-            title: action === 'RELEASE' ? `${naira} returned to your wallet` : `${naira} fee charged`,
-            body: action === 'RELEASE'
-              ? `The ${naira} held for your ${sr.category.name} request has been released back to your wallet.`
-              : `After review, the ${naira} held for your ${sr.category.name} request has been charged.`,
+            ...message[action],
             data: { type: 'FEE_SETTLED', serviceRequestId: sr.id, action },
           },
         });
-        return { id: sr.id };
+        return { id: sr.id, party, action, feeStatus: newStatus };
       });
       return reply.send(ok(result));
     } catch (e) {
