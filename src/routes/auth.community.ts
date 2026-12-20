@@ -6,7 +6,8 @@
 import { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../server';
-import { verifyPassword, ok, fail } from '../utils/helpers';
+import { verifyPassword, hashPassword, ok, fail } from '../utils/helpers';
+import { requireCommunityStaff } from '../middleware/auth';
 import { signTokens, sanitiseUser } from '../services/authService';
 
 const loginSchema = z.object({
@@ -64,6 +65,24 @@ const authCommunityRoutes: FastifyPluginAsync = async (app) => {
     } catch {
       return reply.status(401).send(fail('UNAUTHORIZED', 'Invalid or expired refresh token.'));
     }
+  });
+
+  // ── PATCH /change-password — staff change their own password ───────
+  app.patch('/change-password', { preHandler: requireCommunityStaff }, async (req, reply) => {
+    const parsed = z.object({
+      currentPassword: z.string().min(1),
+      newPassword: z.string().min(8, 'New password must be at least 8 characters.').max(128),
+    }).safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send(fail('VALIDATION_ERROR', parsed.error.issues[0]?.message ?? 'Current and new password required.'));
+    }
+    const me = await prisma.communityAdmin.findFirst({ where: { id: req.authUser.id, isActive: true } });
+    if (!me) return reply.status(401).send(fail('UNAUTHORIZED', 'This account is no longer active.'));
+    if (!(await verifyPassword(parsed.data.currentPassword, me.passwordHash))) {
+      return reply.status(401).send(fail('INVALID_PASSWORD', 'Current password is incorrect.'));
+    }
+    await prisma.communityAdmin.update({ where: { id: me.id }, data: { passwordHash: await hashPassword(parsed.data.newPassword) } });
+    return reply.send(ok({ message: 'Password changed successfully.' }));
   });
 
 };

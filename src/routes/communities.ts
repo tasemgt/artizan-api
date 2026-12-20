@@ -13,7 +13,7 @@ import { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../server';
 import { ok, fail, haversineKm } from '../utils/helpers';
-import { requireRole } from '../middleware/auth';
+import { requireRole, requireCommunityStaff } from '../middleware/auth';
 
 const listSchema = z.object({
   latitude:  z.coerce.number().min(-90).max(90).optional(),
@@ -71,6 +71,54 @@ const communitiesRoutes: FastifyPluginAsync = async (app) => {
     return reply.send(ok(data));
   });
 
+
+  // ── GET /mine — the logged-in community staff member's own community ──
+  // For the dashboard's Community Profile page and sidebar: details, the
+  // member's own account, activity numbers and (for community admins) the
+  // community's dashboard team. Staff can only ever see their own.
+  app.get('/mine', { preHandler: requireCommunityStaff }, async (req, reply) => {
+    const me = await prisma.communityAdmin.findFirst({
+      where: { id: req.authUser.id, isActive: true, community: { isActive: true } },
+      include: { community: true },
+    });
+    if (!me) return reply.status(401).send(fail('UNAUTHORIZED', 'This account is no longer active.'));
+    const c = me.community;
+    const monthStart = new Date(); monthStart.setDate(1); monthStart.setHours(0, 0, 0, 0);
+    const where = { communityId: c.id, deletedAt: null };
+
+    const [byStatus, thisMonth, artisans, gateChecks, team] = await Promise.all([
+      prisma.serviceRequest.groupBy({ by: ['status'], where, _count: { _all: true } }),
+      prisma.serviceRequest.count({ where: { ...where, createdAt: { gte: monthStart } } }),
+      prisma.serviceRequest.findMany({ where: { ...where, artisanId: { not: null }, acceptedAt: { not: null } }, distinct: ['artisanId'], select: { artisanId: true } }),
+      prisma.serviceRequest.count({ where: { ...where, accessCodeUsedAt: { not: null } } }),
+      me.role === 'ADMIN'
+        ? prisma.communityAdmin.findMany({
+            where: { communityId: c.id },
+            select: { id: true, name: true, email: true, role: true, isActive: true, createdAt: true },
+            orderBy: [{ isActive: 'desc' }, { createdAt: 'asc' }],
+          })
+        : Promise.resolve(null),
+    ]);
+    const count = (statuses: string[]) => byStatus.filter((r) => statuses.includes(r.status)).reduce((n, r) => n + r._count._all, 0);
+
+    return reply.send(ok({
+      community: {
+        id: c.id, name: c.name, type: c.type, address: c.address,
+        location: pointCoords(c.geoLocation), createdAt: c.createdAt,
+      },
+      me: { id: me.id, name: me.name, email: me.email, role: me.role, createdAt: me.createdAt },
+      stats: {
+        totalRequests: byStatus.reduce((n, r) => n + r._count._all, 0),
+        thisMonth,
+        inProgress: count(['PENDING', 'ARTISAN_ACCEPTED', 'ARTISAN_ARRIVED', 'ARTISAN_COMPLETED']),
+        completed: count(['COMPLETED']),
+        cancelled: count(['USER_CANCELLED', 'ARTISAN_CANCELLED', 'ARTISAN_REJECTED', 'EXPIRED']),
+        artisansServed: artisans.length,
+        gateChecks,
+      },
+      team,
+    }));
+  });
 };
 
 export default communitiesRoutes;
