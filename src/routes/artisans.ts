@@ -15,6 +15,8 @@ import { uploadProfileImage, uploadVerificationDocument } from '../services/supa
 import { artisanRequestFeeNgn, availableBalance } from '../services/artisanFee';
 import { getSetting } from '../services/platformSettings';
 import { busyArtisanIds } from '../services/artisanBusy';
+import { NEARBY_COMMUNITY_KM } from '../services/communityNetwork';
+import { pointCoords } from './communities';
 
 const verificationSchema = z.object({
   status: z.enum(['APPROVED', 'REJECTED']),
@@ -91,6 +93,21 @@ const artisansRoutes: FastifyPluginAsync = async (app) => {
     // POST /service-requests refuses them.
     const busy = await busyArtisanIds(candidates.map((c) => c.id));
 
+    // Community Artisan Networks: every network each candidate is in
+    // (shown on their profile), and the ones whose community is right where
+    // the user is (within NEARBY_COMMUNITY_KM of its map pin), which give the
+    // "Trusted by" badge and put them first. Never filters anyone out.
+    const memberships = await prisma.communityArtisan.findMany({
+      where: { artisanId: { in: candidates.map((c) => c.id) }, status: 'ACTIVE', community: { isActive: true } },
+      select: { artisanId: true, community: { select: { id: true, name: true, geoLocation: true } } },
+    });
+    const networks = new Map<string, { id: string; name: string; near: boolean }[]>();
+    for (const m of memberships) {
+      const pin = pointCoords(m.community.geoLocation);
+      const near = !!pin && haversineKm(latitude, longitude, pin.latitude, pin.longitude) <= NEARBY_COMMUNITY_KM;
+      networks.set(m.artisanId, [...(networks.get(m.artisanId) ?? []), { id: m.community.id, name: m.community.name, near }]);
+    }
+
     const nearby = candidates
       .filter(({ wallet }) => availableBalance(wallet) >= fee)
       // Never send another person's wallet to the client.
@@ -107,10 +124,13 @@ const artisansRoutes: FastifyPluginAsync = async (app) => {
         ...publicProfile(artisan),
         distanceKm: Math.round(distanceKm * 10) / 10,
         isBusy: busy.has(artisan.id),
+        trustedBy: (networks.get(artisan.id) ?? []).filter((n) => n.near).map(({ id, name }) => ({ id, name })),
+        networks: (networks.get(artisan.id) ?? []).map(({ id, name }) => ({ id, name })),
       }))
-      // Free artisans first (nearest first within each group), so the
-      // "Proceed" button's pick of the first one lands on a free artisan.
-      .sort((a, b) => Number(a.isBusy) - Number(b.isBusy));
+      // Free artisans first, then ones trusted by a community the user is
+      // in, then nearest — so "Proceed" (which takes the first free one)
+      // prefers a trusted artisan.
+      .sort((a, b) => Number(a.isBusy) - Number(b.isBusy) || Number(b.trustedBy.length > 0) - Number(a.trustedBy.length > 0));
 
     return reply.send(ok(nearby));
   });

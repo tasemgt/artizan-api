@@ -93,6 +93,8 @@ app.register(import('./routes/conversations'),    { prefix: '/api/v1/conversatio
 app.register(import('./routes/admin'),            { prefix: '/api/v1/admin' });
 app.register(import('./routes/adminCommunities'), { prefix: '/api/v1/admin/communities' });
 app.register(import('./routes/accessCodes'),      { prefix: '/api/v1/access-codes' });
+app.register(import('./routes/communityNetwork'),  { prefix: '/api/v1/community-network' });
+app.register(import('./routes/artisanCommunities'), { prefix: '/api/v1/artisans/me/communities' });
 
 // ── Error handler ─────────────────────────────────────────────────────
 app.setErrorHandler((error: FastifyError, request, reply) => {
