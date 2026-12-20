@@ -92,6 +92,7 @@ app.register(import('./routes/notifications'),    { prefix: '/api/v1/notificatio
 app.register(import('./routes/conversations'),    { prefix: '/api/v1/conversations' });
 app.register(import('./routes/admin'),            { prefix: '/api/v1/admin' });
 app.register(import('./routes/adminCommunities'), { prefix: '/api/v1/admin/communities' });
+app.register(import('./routes/accessCodes'),      { prefix: '/api/v1/access-codes' });
 
 // ── Error handler ─────────────────────────────────────────────────────
 app.setErrorHandler((error: FastifyError, request, reply) => {

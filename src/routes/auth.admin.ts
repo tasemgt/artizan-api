@@ -43,6 +43,23 @@ const authAdminRoutes: FastifyPluginAsync = async (app) => {
     );
   });
 
+  // ── POST /refresh — new tokens from a refresh token ────────────────
+  // (The dashboard used to drop the session when the 15-minute access token
+  // expired; it now refreshes it the way the mobile app does.)
+  app.post('/refresh', async (req, reply) => {
+    const parsed = z.object({ refreshToken: z.string().min(1) }).safeParse(req.body);
+    if (!parsed.success) return reply.status(400).send(fail('VALIDATION_ERROR', 'Refresh token required.'));
+    try {
+      const decoded = app.jwt.verify(parsed.data.refreshToken) as { id: string; type?: string };
+      if (decoded.type !== 'refresh') throw new Error('Not a refresh token');
+      const admin = await prisma.adminUser.findFirst({ where: { id: decoded.id, isActive: true } });
+      if (!admin) return reply.status(401).send(fail('UNAUTHORIZED', 'Invalid session.'));
+      return reply.send(ok(signTokens(app, { id: admin.id, role: 'super_admin' })));
+    } catch {
+      return reply.status(401).send(fail('UNAUTHORIZED', 'Invalid or expired refresh token.'));
+    }
+  });
+
   // ── PATCH /change-password (authenticated) ─────────────────────────
   app.patch('/change-password', { preHandler: requireAdmin }, async (req, reply) => {
     const parsed = changePasswordSchema.safeParse(req.body);

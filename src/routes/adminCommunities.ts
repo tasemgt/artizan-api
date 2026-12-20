@@ -6,6 +6,9 @@
 // - GET   /:id              one community: stats + recent requests
 // - POST  /                 add
 // - PATCH /:id              edit, or deactivate/reactivate (isActive)
+// - GET   /:id/accounts     the community's dashboard accounts (admin / security)
+// - POST  /:id/accounts     add one (name, email, role, password)
+// - PATCH /accounts/:accountId   rename, change role, reset password, (de)activate
 //
 // Communities are never deleted: requests point at them. Deactivating hides
 // one from the app's list.
@@ -14,9 +17,26 @@ import { FastifyPluginAsync } from 'fastify';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../server';
-import { ok, fail, parsePagination, paginationMeta, toSlug } from '../utils/helpers';
+import { ok, fail, parsePagination, paginationMeta, toSlug, hashPassword } from '../utils/helpers';
 import { requireAdmin } from '../middleware/auth';
 import { pointCoords } from './communities';
+
+const accountFields = {
+  name:     z.string().trim().min(2, 'Name is too short.').max(100),
+  email:    z.string().trim().toLowerCase().email('Enter a valid email address.'),
+  role:     z.enum(['ADMIN', 'SECURITY']),
+  password: z.string().min(8, 'Password must be at least 8 characters.').max(128),
+};
+const createAccountSchema = z.object(accountFields);
+const updateAccountSchema = z.object({
+  name:     accountFields.name.optional(),
+  role:     accountFields.role.optional(),
+  password: accountFields.password.optional(),
+  isActive: z.boolean().optional(),
+}).refine((v) => Object.keys(v).length > 0, { message: 'Nothing to change.' });
+
+// Never send the password hash.
+const accountSelect = { id: true, communityId: true, name: true, email: true, role: true, isActive: true, createdAt: true } as const;
 
 const TYPES = ['RESIDENTIAL', 'OFFICE_PARK', 'CORPORATE_CAMPUS', 'OTHER'] as const;
 const IN_PROGRESS = ['PENDING', 'ARTISAN_ACCEPTED', 'ARTISAN_ARRIVED', 'ARTISAN_COMPLETED'] as const;
@@ -228,6 +248,53 @@ const adminCommunitiesRoutes: FastifyPluginAsync = async (app) => {
     return reply.send(ok(serialize(community)));
   });
 
+
+  // ── Community dashboard accounts ───────────────────────────────────
+  app.get<{ Params: { id: string } }>('/:id/accounts', { preHandler: requireAdmin }, async (req, reply) => {
+    const community = await prisma.community.findUnique({ where: { id: req.params.id }, select: { id: true } });
+    if (!community) return reply.status(404).send(fail('NOT_FOUND', 'Community not found.'));
+    const accounts = await prisma.communityAdmin.findMany({
+      where: { communityId: community.id },
+      select: accountSelect,
+      orderBy: [{ isActive: 'desc' }, { createdAt: 'asc' }],
+    });
+    return reply.send(ok(accounts));
+  });
+
+  app.post<{ Params: { id: string } }>('/:id/accounts', { preHandler: requireAdmin }, async (req, reply) => {
+    const parsed = createAccountSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send(fail('VALIDATION_ERROR', parsed.error.issues[0]?.message ?? 'Invalid input.', parsed.error.flatten().fieldErrors));
+    }
+    const community = await prisma.community.findUnique({ where: { id: req.params.id }, select: { id: true } });
+    if (!community) return reply.status(404).send(fail('NOT_FOUND', 'Community not found.'));
+    const { name, email, role, password } = parsed.data;
+    const taken = await prisma.communityAdmin.findFirst({ where: { email: { equals: email, mode: 'insensitive' } }, select: { id: true } });
+    if (taken) return reply.status(409).send(fail('EMAIL_TAKEN', 'A community account with that email already exists.'));
+    const account = await prisma.communityAdmin.create({
+      data: { communityId: community.id, name, email, role, passwordHash: await hashPassword(password) },
+      select: accountSelect,
+    });
+    return reply.status(201).send(ok(account));
+  });
+
+  app.patch<{ Params: { accountId: string } }>('/accounts/:accountId', { preHandler: requireAdmin }, async (req, reply) => {
+    const parsed = updateAccountSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send(fail('VALIDATION_ERROR', parsed.error.issues[0]?.message ?? 'Invalid input.', parsed.error.flatten().fieldErrors));
+    }
+    const existing = await prisma.communityAdmin.findUnique({ where: { id: req.params.accountId }, select: { id: true } });
+    if (!existing) return reply.status(404).send(fail('NOT_FOUND', 'Account not found.'));
+    const { password, ...rest } = parsed.data;
+    const account = await prisma.communityAdmin.update({
+      where: { id: existing.id },
+      data: { ...rest, ...(password ? { passwordHash: await hashPassword(password) } : {}) },
+      select: accountSelect,
+    });
+    // A deactivated account is refused on its next call (requireActiveStaff
+    // in accessCodes.ts) and can't log in or refresh its session.
+    return reply.send(ok(account));
+  });
 };
 
 export default adminCommunitiesRoutes;
